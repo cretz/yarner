@@ -136,6 +136,17 @@ pub struct VideoRequest {
     /// Named in the prompt `<Audio 1>`, ... (or as the model says).
     #[serde(skip)]
     pub ref_audios: Vec<Vec<u8>>,
+    /// A video (encoded, mp4) whose last frame this one starts from: a movie's take
+    /// carrying on (a clip made before its last frame was kept; see `from_frame`).
+    #[serde(skip)]
+    pub from_video: Option<Vec<u8>>,
+    /// The frame (PNG, lossless) this one starts from, pinned as its first frame: a
+    /// movie's take carrying on from the clip before's kept last frame.
+    #[serde(skip)]
+    pub from_frame: Option<Vec<u8>>,
+    /// Hand back its last frame, lossless, for the clip that carries on from it.
+    #[serde(default)]
+    pub last_frame: bool,
     #[serde(default)]
     pub seed: Option<u64>,
     /// Adapters to blend in (the story's picks for this model).
@@ -166,6 +177,25 @@ pub struct AudioRequest {
     pub seed: Option<u64>,
 }
 
+/// A song: the music in words, what's sung, how long, and a recording it takes its sound
+/// after (a station's or a request's reference track).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MusicRequest {
+    pub model: String,
+    /// Style, mood, tempo, instruments, vocals.
+    pub description: String,
+    /// What's sung, with section tags (`[verse]`, `[chorus]`); empty for an instrumental.
+    #[serde(default)]
+    pub lyrics: String,
+    #[serde(default)]
+    pub seconds: Option<f32>,
+    /// Encoded audio bytes the song takes its sound after (timbre, mix, performance).
+    #[serde(skip)]
+    pub reference: Option<Vec<u8>>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
 /// An adapter the vault holds for a model, for picking (its name is the vault's, shown
 /// only to whoever has the password).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +213,7 @@ pub enum Job {
     Image(ImageRequest),
     Video(VideoRequest),
     Audio(AudioRequest),
+    Music(MusicRequest),
 }
 
 impl Job {
@@ -192,6 +223,7 @@ impl Job {
             Job::Image(_) => JobKind::Image,
             Job::Video(_) => JobKind::Video,
             Job::Audio(_) => JobKind::Audio,
+            Job::Music(_) => JobKind::Music,
         }
     }
 }
@@ -203,6 +235,7 @@ pub enum JobKind {
     Image,
     Video,
     Audio,
+    Music,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,6 +245,8 @@ pub enum JobOutput {
     Media {
         bytes: Vec<u8>,
         mime: String,
+        /// A video's last frame (PNG, lossless), when asked for (`VideoRequest::last_frame`).
+        last_frame: Option<Vec<u8>>,
     },
 }
 
@@ -290,9 +325,31 @@ pub struct ModelCaps {
     /// What it makes includes sound (a video with a soundtrack; an audio model).
     #[serde(default)]
     pub makes_audio: bool,
+    /// A video model: its longest clip (seconds) at its default size, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_video_secs: Option<f32>,
+    /// A video model whose clips must fit a packed-row budget (MiniMax-H3 family): the
+    /// most rows this server runs (`Backend::packed_rows` counts a clip's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u32>,
     /// An audio model: what it makes and takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioCaps>,
+}
+
+/// A video clip's size in its parts, for a row-budgeted model's count.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipSize {
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    /// Each picture as prepared (width, height): a pinned first frame first, then the
+    /// references.
+    pub pictures: Vec<(u32, u32)>,
+    /// Each voice clip's length (seconds, cut to the clip's).
+    pub audio_seconds: Vec<f64>,
+    /// The prompt's own tokens (an estimate).
+    pub prompt_tokens: usize,
 }
 
 /// What an audio model makes and takes.
@@ -320,6 +377,9 @@ pub trait Backend: Send + Sync + 'static {
     fn reprioritize(&self, id: &JobId, priority: Priority) -> BoxFuture<'_, ()>;
     fn cancel(&self, id: &JobId) -> BoxFuture<'_, ()>;
     fn queue(&self) -> BoxFuture<'_, Vec<QueueEntry>>;
+    /// Never pause this job for another that cuts in (a movie's clip: pausing it swaps the
+    /// video model out and back). Holds for every story on the backend.
+    fn steady(&self, _id: &JobId) {}
     /// Open a text session for `model`. Backends without sessions return `None`.
     fn create_session(&self, model: &str) -> BoxFuture<'_, Option<String>>;
     /// Forget a session.
@@ -360,6 +420,12 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
     /// The models the backend can run (empty: it doesn't say).
+    /// The packed rows a clip of a row-budgeted video model takes (`None`: not known
+    /// here; see `ModelCaps::max_rows`).
+    fn packed_rows(&self, _clip: &ClipSize) -> Option<usize> {
+        None
+    }
+
     fn models(&self) -> BoxFuture<'_, Vec<ModelCaps>> {
         Box::pin(async { vec![] })
     }

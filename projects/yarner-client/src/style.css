@@ -97,6 +97,11 @@ button,
     color 0.15s;
 }
 
+a.button {
+  display: inline-block;
+  text-decoration: none;
+}
+
 button:hover:not(:disabled),
 .button:hover {
   background: rgba(255, 255, 255, 0.12);
@@ -314,12 +319,68 @@ label.radio {
 }
 
 .story-pick {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
   text-align: left;
   font-family: var(--serif);
   font-size: 1.1rem;
 }
 
-/* Story home. */
+.story-pick-title {
+  flex: 1;
+  min-width: 0;
+}
+
+/* What each one on the list is: a story or a movie. */
+.kind-tag {
+  font-family: var(--sans);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.story-pick[data-kind="movie"] .kind-tag {
+  color: var(--accent);
+}
+
+/* Making one: a story or a movie, picked for good. */
+.kind-pick {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
+.kind-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  text-align: left;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  white-space: normal;
+}
+
+.kind-option strong {
+  font-family: var(--serif);
+  font-size: 1.1rem;
+}
+
+.kind-option.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+@media (max-width: 420px) {
+  .kind-pick {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Story and movie home. */
 
 .home {
   position: relative;
@@ -1192,12 +1253,17 @@ button.menu-item.primary {
   text-shadow: 0 1px 3px #000;
 }
 
-.quick button:hover:not(:disabled) {
-  background: none;
-  color: var(--text);
+/* Hover only where there's a real pointer: on a phone the button last tapped stays
+   "hovered", and that hid whether Skip and Auto were on (2026-11-25 alpha). */
+@media (hover: hover) {
+  .quick button:hover:not(:disabled) {
+    background: none;
+    color: var(--text);
+  }
 }
 
-.quick button.on {
+.quick button.on,
+.quick button.on:hover:not(:disabled) {
   color: var(--accent);
   background: none;
 }
@@ -1557,6 +1623,17 @@ button.menu-item.primary {
 .notes dd {
   margin: 0;
   color: #cfc9be;
+  /* A clip's planned moments, one per line. */
+  white-space: pre-line;
+}
+
+/* A movie's whole plan: its lines and indents as written. */
+.plan-text {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #cfc9be;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .queue {
@@ -1705,11 +1782,15 @@ button.menu-item.primary {
 }
 
 .lg.pending {
-  border-top: 2px dashed #5b6170;
+  border-top: 2px dashed #8a92a6;
 }
 
 .lg.rejoin {
-  border-top: 2px dashed #7c8fb8;
+  border-top: 2px dashed #9db0dc;
+}
+
+.lg.unwritten {
+  border-top: 1.5px dashed rgba(180, 188, 205, 0.6);
 }
 
 .lg.gen {
@@ -1718,6 +1799,27 @@ button.menu-item.primary {
   border: none;
   border-radius: 50%;
   background: var(--accent);
+  animation: pulse 1.2s infinite;
+}
+
+.lg.gen.lined {
+  opacity: 0.45;
+  animation: none;
+}
+
+.lg.video {
+  width: 14px;
+  height: 10px;
+  border: none;
+  border-radius: 3px;
+  background: #e86a6a;
+}
+
+.lg.making {
+  width: 14px;
+  height: 10px;
+  border: 2px solid #8fd3c1;
+  border-radius: 3px;
   animation: pulse 1.2s infinite;
 }
 
@@ -2152,4 +2254,269 @@ body:has(.play) {
 }
 .gpu-control p {
   margin: 4px 0 0;
+}
+.paused-banner:empty {
+  display: none;
+}
+.paused-banner {
+  margin: 8px 0 12px;
+}
+.paused-banner button {
+  margin-top: 6px;
+}
+
+/* A movie: the film full screen, its bar and buttons along the bottom. */
+.contents {
+  display: contents;
+}
+
+.film .film-frame {
+  position: absolute;
+  inset: 0;
+}
+
+.film .film-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  opacity: 0;
+}
+
+.film .film-video.on {
+  opacity: 1;
+}
+
+.film .film-wait,
+.film .film-scene {
+  position: absolute;
+  left: 50%;
+  top: 45%;
+  transform: translate(-50%, -50%);
+  color: var(--muted);
+  font: 1.1rem var(--serif);
+  pointer-events: none;
+}
+
+.film .film-wait {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.8rem;
+  width: min(90vw, 32rem);
+  text-align: center;
+}
+
+.film .film-wait p {
+  margin: 0;
+}
+
+.film-wait-ring .ring {
+  width: 3rem;
+  height: 3rem;
+}
+
+/* A scene's title: a moment at its start, then gone. */
+.film .film-scene {
+  animation: film-title 2.5s ease-in-out forwards;
+}
+
+@keyframes film-title {
+  0% {
+    opacity: 0;
+  }
+  15%,
+  70% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* What's being made, under the controls. */
+.film .film-making {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 4px;
+}
+
+.film .film-scene {
+  top: 12%;
+  color: var(--text);
+  text-shadow: 0 1px 6px #000;
+}
+
+.film .film-hud {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 8px 16px calc(8px + env(safe-area-inset-bottom));
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.8), rgba(0, 0, 0, 0));
+}
+
+.film .film-hud .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.film .film-hud .grow {
+  flex: 1;
+  min-width: 8em;
+}
+
+/* The bar is a scrubber: tap or drag anywhere on it (a tall touch area round a thin bar). */
+.film-scrub {
+  padding: 8px 0;
+  margin-bottom: 2px;
+  touch-action: none;
+  cursor: pointer;
+}
+
+.film-bar {
+  display: flex;
+  gap: 3px;
+  height: 10px;
+}
+
+.film-bar .seg {
+  position: relative;
+  overflow: hidden;
+  min-width: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--line-strong);
+  cursor: pointer;
+}
+
+/* How far into the clip on screen; for a clip being made, how far that is. */
+.film-bar .seg .fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--text);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.film-bar .seg:not(.here) .fill {
+  background: var(--warn);
+  opacity: 0.6;
+}
+
+.film-bar .seg.making:not(.here) {
+  background: var(--line);
+}
+
+.film-bar .seg.ready {
+  background: var(--muted);
+}
+
+.film-bar .seg.failed {
+  background: var(--bad);
+}
+
+.film-bar .seg.redoing {
+  background: var(--warn);
+}
+
+.film-bar .seg.joined {
+  /* A take carrying on: no gap before it. */
+  margin-left: -3px;
+}
+
+.film-bar .seg.here {
+  background: var(--accent);
+}
+
+.film-bar .rest {
+  border-radius: 2px;
+  background: var(--line);
+}
+
+/* Movie edit panel: which clip it is editing. */
+.clip-where {
+  font-weight: 600;
+  margin: 0 0 0.25rem;
+}
+
+/* Radio: the player, and the library as a full listing (like a phone's music app). */
+.radio {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.radio-top,
+.library-top {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.radio-top .open-library,
+.library-top .select-toggle {
+  margin-left: auto;
+}
+.radio-audio {
+  width: 100%;
+}
+.radio-controls {
+  display: flex;
+  justify-content: center;
+}
+.radio .lyrics {
+  white-space: pre-wrap;
+  font: inherit;
+}
+.radio .request {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.radio .request input[name="request"] {
+  flex: 1 1 12rem;
+}
+.reaction {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.library {
+  position: fixed;
+  inset: 0;
+  background: var(--bg, #111);
+  overflow-y: auto;
+  padding: 1rem;
+  z-index: 20;
+}
+.song-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.song-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.25rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  cursor: pointer;
+}
+.song-row.playing .song-title {
+  font-weight: 700;
+}
+.song-text {
+  flex: 1;
+  min-width: 0;
+}
+.song-meta {
+  white-space: nowrap;
 }

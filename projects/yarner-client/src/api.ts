@@ -51,6 +51,55 @@ export interface MediaView {
   caption: string;
   width: number;
   height: number;
+  /** The take on screen (tried again / put back): changes when the picture does. */
+  take?: number;
+  /** How long it took to make (seconds; none for what was made before this was kept). */
+  took_secs?: number;
+}
+
+/** How long a screen's parts took to make (seconds). */
+export interface Took {
+  writing?: number;
+  screen?: number;
+  voices?: number[];
+  sounds?: number[];
+}
+
+/** Work under way on a movie's clip. */
+export interface Making {
+  stage: "writing" | "filming" | "waiting";
+  progress?: number;
+  secs: number;
+}
+
+/** What went to the generator for a picture or video, word for word. */
+export interface Sent {
+  prompt: string;
+  model: string;
+  refs: string[];
+  loras: string[];
+  voices: number;
+  at: number;
+}
+
+/** Edit mode: how a picture or video was made, and its earlier takes. */
+export interface MediaAbout {
+  id: string;
+  kind: MediaKind;
+  status: MediaStatus;
+  /** What the storyteller asked for. */
+  asked: string;
+  /** What was sent for the take on screen (null: made before prompts were kept). */
+  sent: Sent | null;
+  /** Being made again (the take on screen stays until the new one is made). */
+  redoing: boolean;
+  /** The author's own prompt it's being made again with. */
+  redo_prompt: string | null;
+  /** The last try again failed (the take on screen stayed). */
+  redo_failed: string | null;
+  /** Earlier takes, oldest first: each one's prompt, when kept. */
+  earlier: (string | null)[];
+  error: string | null;
 }
 
 export interface ChoiceView {
@@ -114,6 +163,8 @@ export interface BeatView {
   ambience?: string | null;
   /** At this decision the player may write their own choice. */
   own_choices?: boolean;
+  /** How long what this screen made took. */
+  took?: Took;
 }
 
 export interface HistoryEntry {
@@ -134,11 +185,17 @@ export interface PlayView {
   /** Before the opening shows: what's being made for it and how far (0..1). */
   opening?: [string, number | null];
   state: [string, string][];
+  /** The scene the reader is in, as planned: (what, text) rows. */
+  scene?: [string, string][];
   history: HistoryEntry[];
   /** While waiting for the next beat: its lines written so far. */
   draft?: Line[] | null;
   /** The story's picture size: the play screen keeps this shape. */
   frame?: [number, number];
+  /** Part of this path was deleted: how many screens from the start are still there. */
+  deleted?: number;
+  /** The story is marked finished: what isn't written stays unwritten. */
+  finished?: boolean;
 }
 
 export interface Hop {
@@ -181,6 +238,8 @@ export interface MapNode {
   on_path: boolean;
   ending: boolean;
   path_index: number | null;
+  /** Its picture, video or voices being made right now. */
+  making?: ("image" | "video" | "audio")[];
 }
 
 export interface MapEdge {
@@ -198,6 +257,10 @@ export interface MapView {
   nodes: MapNode[];
   edges: MapEdge[];
   generating: [string, number][];
+  /** Of those, the ones being written right now (the rest are lined up). */
+  writing?: [string, number][];
+  /** Options not written yet (a beat and its exit): shown, so a fork shows. */
+  unwritten?: [string, number][];
 }
 
 export interface PromptRev {
@@ -252,14 +315,31 @@ export interface ObjectView {
   history: ObjectRev[];
 }
 
-export interface Settings {
+/** What a project is, picked when it's made and never changed. */
+export type Kind = "story" | "movie" | "radio";
+
+/** Settings both kinds have (models, size). */
+export interface CommonSettings {
   text_model: string;
   image_model: string;
   image_edit_model: string;
-  video_model: string;
+  /** Video with references (a movie's every clip). */
   video_ref_model: string;
   width: number;
   height: number;
+  /** How it's framed (pictures' shape; how it's shown on a phone). */
+  orientation?: "landscape" | "portrait";
+  /** LoRA adapters switched on, by picture/video model id (only these are used). */
+  loras?: Record<string, Lora[]>;
+  /** Videos' own size; unset = the pictures' size. */
+  video_size?: [number, number];
+  voice_model?: string;
+  voice_design_model?: string;
+}
+
+/** A story's own settings. */
+export interface StorySettings {
+  video_model: string;
   video: boolean;
   think: boolean;
   /** Beats that must pass after a new picture before the next (0 = no limit). */
@@ -270,21 +350,89 @@ export interface Settings {
   choice_max?: number;
   /** The story can't end before this many beats (0 = any time). */
   min_beats?: number;
-  /** How the story is framed (pictures' shape; how it plays on a phone). */
-  orientation?: "landscape" | "portrait";
-  /** LoRA adapters switched on, by picture/video model id (only these are used). */
-  loras?: Record<string, Lora[]>;
-  /** Videos' own size; unset = the pictures' size. */
-  video_size?: [number, number];
+  /** Generating in the background: which unwritten screens go first. */
+  fill_order?: "deep" | "balanced" | "wide";
   /** Speak talking characters' lines aloud. */
   voices?: boolean;
   /** Sound effects and background sounds. */
   sounds?: boolean;
   /** The talking object whose voice reads the narration (unset: silent). */
   narrator?: string | null;
-  voice_model?: string;
-  voice_design_model?: string;
   sound_model?: string;
+}
+
+/** A movie's own settings. */
+export interface MovieSettings {
+  /** The longest clip (seconds). */
+  clip_secs?: number;
+  /** The longest unbroken take, in clips (1: every clip cuts). */
+  take_clips?: number;
+  /** Most shots in one clip (cuts inside it; 1: one unbroken shot each). */
+  clip_shots?: number;
+  /** The whole movie is one unbroken shot: every clip after the first carries on. */
+  one_take?: boolean;
+  /** The script is read again by its writer as a hard editor before the clips are planned. */
+  plan_think?: boolean;
+  plan_paced?: boolean;
+  /** The shortest and longest length (minutes): it ends between them. */
+  min_minutes?: number;
+  max_minutes?: number;
+}
+
+/** A radio station's own settings. */
+export interface RadioSettings {
+  music_model?: string;
+  /** The longest a song runs (seconds). */
+  song_secs?: number;
+  /** An uploaded recording every song takes its sound after. */
+  station_reference?: string | null;
+  /** Songs from the library come round again. */
+  replay?: boolean;
+  /** One song in this many is from the library. */
+  replay_every?: number;
+  /** Not again within this many songs. */
+  no_repeat?: number;
+  /** New songs kept made ahead. */
+  songs_ahead?: number;
+}
+
+/** Settings as saved (flat): only the project's own kind's are shown or used. */
+export type Settings = CommonSettings & StorySettings & MovieSettings & RadioSettings;
+
+export type Reaction = "liked" | "disliked" | "no_opinion";
+
+/** A song, as the player and the library show it. */
+export interface SongView {
+  id: string;
+  title: string;
+  description: string;
+  lyrics: string;
+  seconds: number;
+  /** Its audio (a media id). */
+  media: string;
+  ready: boolean;
+  failed?: boolean;
+  liked?: boolean | null;
+  reacted?: boolean;
+  requested?: boolean;
+  /** Times this listener heard it. */
+  plays: number;
+  at: number;
+}
+
+/** A listener's station. */
+export interface RadioView {
+  now: SongView | null;
+  waiting: boolean;
+  /** What's under way, in words. */
+  making: string[];
+  /** Requests not made into a song yet. */
+  requests: number;
+  /** Every song, newest first. */
+  library: SongView[];
+  finished?: boolean;
+  /** New songs stopped: the last few failed (the music model's error). A request tries again. */
+  failing?: string;
 }
 
 /** A LoRA adapter to blend in: a vault entry, at a weight. */
@@ -345,7 +493,40 @@ export const setGpuPaused = (paused: boolean) =>
 export const listModels = () =>
   request<{ models: ModelCaps[] }>("GET", "/api/models").then((r) => r.models);
 
+/** One clip of a movie. */
+export interface FilmClip {
+  beat: string;
+  media: string | null;
+  seconds: number;
+  /** Where it starts in the film (seconds). */
+  start: number;
+  join: "cut" | "continue";
+  /** It opens a scene: the scene's title. */
+  label: string | null;
+  what: string;
+  status: "requested" | "ready" | "failed";
+  tries: number;
+  redoing: boolean;
+  took?: Took;
+  /** Being written again or filmed right now. */
+  making?: Making;
+}
+
+/** A movie as it stands. */
+export interface FilmView {
+  clips: FilmClip[];
+  planned_secs: number;
+  /** Seconds from the start that play straight through. */
+  made_secs: number;
+  ended: boolean;
+  /** Who and what in the setup still needs a reference picture (nothing is made till then). */
+  unpictured?: string[];
+  /** The clip after the last one written, while it's being written. */
+  next?: Making;
+}
+
 export interface SetupView {
+  kind: Kind;
   prompts: PromptView[];
   objects: ObjectView[];
   settings: Settings;
@@ -369,6 +550,7 @@ export interface StoryRef {
   handle: string;
   id: string;
   title: string;
+  kind?: Kind;
 }
 
 export interface StoryInfo {
@@ -378,7 +560,13 @@ export interface StoryInfo {
   saves: Save[];
   prefs: unknown;
   keep_secs: number | null;
+  /** A movie being made in the background until it's done. */
+  keep_until_done?: boolean;
   started: boolean;
+  /** A story or a movie. */
+  kind: Kind;
+  /** Marked finished: nothing new is written. */
+  finished?: boolean;
 }
 
 export interface QueueEntry {
@@ -439,10 +627,16 @@ export class ApiError extends Error {
   }
 }
 
-let lockedHandler: () => void = () => {};
-/** Called when the server says the story is locked (401). */
-export function onLocked(f: () => void) {
+let lockedHandler: (handle: string | null) => void = () => {};
+/** Called when the server says a story is locked (401), with that story's handle. */
+export function onLocked(f: (handle: string | null) => void) {
   lockedHandler = f;
+}
+
+/** The story handle a request's URL is for ("/api/s/<handle>/..."), if any. */
+function handleOf(url: string): string | null {
+  const m = /\/api\/s\/([^/?#]+)/.exec(url);
+  return m ? decodeURIComponent(m[1]) : null;
 }
 
 async function request<T>(
@@ -471,7 +665,7 @@ async function request<T>(
     } catch {
       // Not JSON: keep the status line.
     }
-    if (res.status === 401) lockedHandler();
+    if (res.status === 401) lockedHandler(handleOf(url));
     throw new ApiError(res.status, msg);
   }
   return (await res.json()) as T;
@@ -490,8 +684,8 @@ export const checkServer = () =>
 export const unlock = (passphrase: string) =>
   request<{ stories: StoryRef[] }>("POST", "/api/unlock", { passphrase }).then((r) => r.stories);
 
-export const createStory = (title: string, passphrase: string) =>
-  request<StoryRef>("POST", "/api/stories", { title, passphrase });
+export const createStory = (title: string, passphrase: string, kind: Kind) =>
+  request<StoryRef>("POST", "/api/stories", { title, passphrase, kind });
 
 export const importBundle = (file: Blob, bundlePassphrase: string, passphrase: string) =>
   request<StoryRef>("POST", "/api/import", undefined, {
@@ -535,7 +729,23 @@ export class StoryApi implements Source, Editor {
     this.call<object>("POST", "/delete", { passphrase }).then(() => {});
   newFromSetup = (title: string, passphrase: string) =>
     this.call<StoryRef>("POST", "/new-from-setup", { title, passphrase });
-  keep = (hours: number) => this.call<object>("POST", "/keep", { hours }).then(() => {});
+  keep = (hours: number, untilDone = false) =>
+    this.call<object>("POST", "/keep", { hours, until_done: untilDone }).then(() => {});
+  setFinished = (on: boolean) => this.call<object>("POST", "/finished", { on }).then(() => {});
+  radio = (p: string) => this.call<RadioView>("GET", `/radio/${encodeURIComponent(p)}`);
+  radioNext = (p: string, reaction?: Reaction) =>
+    this.call<{ result: AdvanceResult; view: RadioView }>(
+      "POST",
+      `/radio/${encodeURIComponent(p)}/next`,
+      { reaction: reaction ?? null },
+    );
+  radioPlay = (p: string, song: string) =>
+    this.call<RadioView>("POST", `/radio/${encodeURIComponent(p)}/play`, { song });
+  requestSong = (text: string, reference?: string | null) =>
+    this.call<{ id: string }>("POST", "/radio/request", { text, reference: reference ?? null });
+  react = (song: string, reaction: Reaction) =>
+    this.call<object>("POST", "/radio/react", { song, reaction }).then(() => {});
+  deleteSongs = (ids: string[]) => this.call<{ deleted: number }>("POST", "/radio/delete", { ids });
   setTitle = (title: string) => this.call<object>("POST", "/title", { title }).then(() => {});
   changePassphrase = (passphrase: string) =>
     this.call<object>("POST", "/passphrase", { passphrase }).then(() => {});
@@ -553,6 +763,15 @@ export class StoryApi implements Source, Editor {
       make,
       anchor,
     }).then((r) => r.voice);
+
+  mediaAbout = (id: string) =>
+    this.call<MediaAbout>("GET", `/media/${encodeURIComponent(id)}/about`);
+  retryMedia = (id: string, prompt?: string) =>
+    this.call<object>("POST", `/media/${encodeURIComponent(id)}/retry`, {
+      prompt: prompt ?? null,
+    }).then(() => {});
+  putBackMedia = (id: string, take: number) =>
+    this.call<object>("POST", `/media/${encodeURIComponent(id)}/put-back`, { take }).then(() => {});
 
   removeObject = (id: string, anchor: Anchor) =>
     this.call<object>("POST", `/object/${encodeURIComponent(id)}/remove`, {
@@ -579,10 +798,17 @@ export class StoryApi implements Source, Editor {
     });
   mediaUrl = (id: string) => `${this.base}/media/${encodeURIComponent(id)}`;
 
+  // A movie.
+  film = (play?: string | null) => this.call<FilmView>("GET", `/film${q({ play })}`);
+  /** The clips made so far joined into one mp4, to save. */
+  filmUrl = (play?: string | null) => `${this.base}/film.mp4${q({ play })}`;
+
   // Playthroughs.
   plays = () => this.call<Play[]>("GET", "/plays");
   newPlay = (name = "") => this.call<{ id: string }>("POST", "/plays", { name });
   play = (p: string) => this.call<PlayView>("GET", this.p(p));
+  /** The whole plan of the movie this reader is in, their clip marked (null: none yet). */
+  plan = (p: string) => this.call<{ plan: string | null }>("GET", `${this.p(p)}/plan`);
   deletePlay = (p: string) => this.call<object>("DELETE", this.p(p)).then(() => {});
   advance = (p: string, exit?: number | null) =>
     this.call<{ result: AdvanceResult; view: PlayView }>("POST", `${this.p(p)}/advance`, {
@@ -624,6 +850,9 @@ export class StoryApi implements Source, Editor {
       beat,
       via: via ?? null,
     });
+  deleteFrom = (p: string, withThis: boolean) =>
+    this.call<PlayView>("POST", `${this.p(p)}/delete`, { with_this: withThis });
+  toRemaining = (p: string) => this.call<PlayView>("POST", `${this.p(p)}/to-remaining`, {});
   rerun = (p: string, prompt?: string, scope: Scope = "here") =>
     this.call<PlayView>("POST", `${this.p(p)}/rerun`, prompt ? { prompt, scope } : {});
   fork = (p: string, prompt?: string) =>
@@ -644,7 +873,7 @@ export class StoryApi implements Source, Editor {
         .json()
         .then((j: { error?: string }) => j.error)
         .catch(() => null);
-      if (res.status === 401) lockedHandler();
+      if (res.status === 401) lockedHandler(this.handle);
       throw new ApiError(res.status, msg ?? `${res.status} ${res.statusText}`);
     }
     const blob = await res.blob();

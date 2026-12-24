@@ -57,9 +57,25 @@ struct Args {
     /// you added there. Default: its own, under the data directory.
     #[arg(long, requires = "thinfer_managed")]
     thinfer_vault_dir: Option<PathBuf>,
+    /// RAM the managed thinfer-serve may hold for the text model (locked: Windows can't
+    /// page it out). More writes faster: 16G is about twice as fast as 6G.
+    #[arg(long, default_value = "6G", value_parser = budget)]
+    thinfer_text_ram: String,
+    /// RAM it may hold for stories' places in the text, on top of that. More rereads less
+    /// when a story is filled out wide.
+    #[arg(long, default_value = "4G", value_parser = budget)]
+    thinfer_session_ram: String,
+    /// Hold the text model's RAM through pictures and videos too, so the text after one
+    /// starts sooner. It comes on top of what they use.
+    #[arg(long, requires = "thinfer_managed")]
+    thinfer_keep_text: bool,
     /// Use the built-in mock generator (placeholder pictures, scripted story).
     #[arg(long)]
     mock: bool,
+    /// Testing the writing: only text goes to the generator; pictures, videos and
+    /// sounds are instant placeholders.
+    #[arg(long)]
+    fake_media: bool,
     /// Mock job durations as a fraction of real-world ones (0 = instant).
     #[arg(long, default_value_t = 0.05)]
     mock_scale: f64,
@@ -85,6 +101,16 @@ struct Args {
     /// options given on the command line win. Relative paths in it are relative to it.
     #[arg(long)]
     config: Option<PathBuf>,
+}
+
+/// A memory size as thinfer-serve reads them ("6G", "512M").
+fn budget(s: &str) -> Result<String, String> {
+    let n = s.strip_suffix(['G', 'M']).unwrap_or_default();
+    if n.parse::<u32>().is_ok_and(|n| n > 0) {
+        Ok(s.to_string())
+    } else {
+        Err("a size like 6G or 512M".into())
+    }
 }
 
 /// Options that name files: relative ones in a config file are taken from its folder.
@@ -210,6 +236,9 @@ async fn main() -> anyhow::Result<()> {
             download: args.thinfer_download,
             keep: args.thinfer_keep,
             vault_dir: args.thinfer_vault_dir.clone(),
+            text_ram: args.thinfer_text_ram.clone(),
+            session_ram: args.thinfer_session_ram.clone(),
+            keep_text: args.thinfer_keep_text,
         })
         .await?;
         if m.adopted {
@@ -256,6 +285,13 @@ async fn main() -> anyhow::Result<()> {
         let m = MockThinfer::new(Timing::instant());
         m.set_down(true);
         m
+    };
+
+    let backend: Arc<dyn Backend> = if args.fake_media {
+        tracing::info!("fake media: pictures, videos and sounds are placeholders");
+        yarner_server::split::Split::new(backend, MockThinfer::new(Timing::instant()))
+    } else {
+        backend
     };
 
     let install =

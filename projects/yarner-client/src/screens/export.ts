@@ -1,10 +1,10 @@
-// Export: a passphrase-protected bundle of the story, downloaded as `<title>.yarner`.
+// Export: a passphrase-protected bundle of the story or movie, downloaded as `<title>.yarner`.
 
-import type { ExportReport } from "../api.ts";
+import type { ExportReport, Kind } from "../api.ts";
 import type { Source } from "../source.ts";
 import { action, bind, h, modal, signal } from "../ui.ts";
 
-export function openExport(src: Source, title: string) {
+export function openExport(src: Source, title: string, kind: Kind) {
   const ed = src.edit;
   if (!ed) return;
   const pass = signal("");
@@ -24,7 +24,7 @@ export function openExport(src: Source, title: string) {
       h(
         "p",
         { class: "muted" },
-        "A bundle is one encrypted file anyone with its passphrase can open (and import into their own yarner). Choose a passphrase for it; it can differ from this story's.",
+        `A bundle is one encrypted file anyone with its passphrase can open (and import into their own yarner). Choose a passphrase for it; it can differ from this ${kind}'s.`,
       ),
       h(
         "form",
@@ -70,8 +70,8 @@ export function openExport(src: Source, title: string) {
           "div",
           { class: "report" },
           h("h3", null, "Exported"),
-          h("p", null, `${r.beats} beats.`),
-          r.pending_dropped
+          h("p", null, kind === "movie" ? `${r.beats} clips.` : `${r.beats} beats.`),
+          kind === "story" && r.pending_dropped
             ? h(
                 "p",
                 null,
@@ -85,7 +85,7 @@ export function openExport(src: Source, title: string) {
                 `${r.media_unfinished} pictures or videos still being made were left out.`,
               )
             : null,
-          r.untaken.length
+          kind === "story" && r.untaken.length
             ? h(
                 "div",
                 null,
@@ -111,7 +111,7 @@ export function openExport(src: Source, title: string) {
 }
 
 function safeName(s: string): string {
-  return (s.trim() || "story").replace(/[\\/:*?"<>|]+/g, "-").slice(0, 80);
+  return (s.trim() || "untitled").replace(/[\\/:*?"<>|]+/g, "-").slice(0, 80);
 }
 
 function download(blob: Blob, name: string) {

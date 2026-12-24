@@ -53,7 +53,8 @@ async fn exported_story_plays_read_only() {
             && beat["shows"]["status"] == "ready"
         {
             assert!(!p.media(id).unwrap().is_empty());
-            assert_eq!(p.media_mime(id), "image/png");
+            let mime = p.media_mime(id);
+            assert!(mime == "image/png" || mime == "video/mp4", "{mime}");
             images += 1;
         }
         seen += 1;
@@ -82,4 +83,68 @@ async fn exported_story_plays_read_only() {
             .iter()
             .all(|n| n["pending"] == false)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exported_movie_plays_as_one_film() {
+    use yarner_engine::model::{RefImage, Settings};
+    let dir = tempfile::tempdir().unwrap();
+    let inst = Install::open_with(dir.path(), KdfParams::insecure_fast()).unwrap();
+    let story = inst.create_story("pw", br#"{"title":"Ferry"}"#).unwrap();
+    let e = Engine::open(
+        story,
+        MockThinfer::new(Timing::instant()),
+        Config::default(),
+    )
+    .unwrap();
+    e.set_prompt(STORY_PROMPT, "A night ferry.", None, Scope::FromHere)
+        .unwrap();
+    let png = yarner_testkit::png::placeholder(16, 16, 1);
+    let media = e
+        .upload_media(&png, "image/png", "Jonas", vec!["Jonas".into()])
+        .unwrap();
+    let refs = vec![RefImage {
+        media,
+        caption: "Jonas".into(),
+        use_for: String::new(),
+    }];
+    e.put_object(None, "Jonas", "A deckhand.", refs, true, None, None)
+        .unwrap();
+    e.make_kind(yarner_engine::model::Kind::Movie).unwrap();
+    e.set_settings(
+        Settings {
+            movie: yarner_engine::model::MovieSettings {
+                min_minutes: 0.5,
+                max_minutes: 1.0,
+                ..Default::default()
+            },
+            ..Settings::default()
+        },
+        None,
+    )
+    .unwrap();
+    // Made with nobody watching, then watched a little (as a player would).
+    e.set_fill(true);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !(e.idle()
+        && yarner_engine::movie::is_movie(&e.with_graph(|g| g.clone()))
+        && e.film_view(None).ended)
+    {
+        assert!(std::time::Instant::now() < deadline, "never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let made = e.film_view(None).clips.len();
+    assert!(made >= 4, "{made} clips");
+    let play = e.new_play("p").unwrap();
+    for _ in 0..2 {
+        let _ = e.advance(&play, Some(0));
+    }
+    let (cur, _) = e
+        .export(&inst, "share it", std::io::Cursor::new(Vec::new()))
+        .unwrap();
+    let p = Player::open(cur.into_inner(), "share it").unwrap();
+    assert!(p.is_movie());
+    let f: Value = serde_json::from_str(&p.film(&p.start()).unwrap()).unwrap();
+    assert_eq!(f["clips"].as_array().unwrap().len(), made, "{f}");
+    assert_eq!(f["ended"], true);
 }

@@ -7,6 +7,7 @@ import type { Player } from "../../yarner-wasm/pkg/yarner_wasm.js";
 import type {
   AdvanceResult,
   Hop,
+  FilmView,
   MapView,
   Play,
   PlayView,
@@ -95,6 +96,7 @@ export class BundleSource implements Source {
       prefs: this.prefsValue,
       keep_secs: null,
       started: true,
+      kind: this.p().is_movie() ? "movie" : "story",
     };
   }
 
@@ -185,6 +187,11 @@ export class BundleSource implements Source {
     return this.view(p);
   }
 
+  // Nothing in a bundle is ever deleted.
+  async toRemaining(p: string): Promise<PlayView> {
+    return this.view(p);
+  }
+
   async favor(): Promise<void> {}
 
   async save(p: string, name: string, slot?: number, line?: number): Promise<{ id: string }> {
@@ -230,6 +237,11 @@ export class BundleSource implements Source {
   async map(play?: string | null): Promise<MapView> {
     const path = play ? this.path(play) : [];
     return JSON.parse(this.p().map(JSON.stringify(path))) as MapView;
+  }
+
+  async film(play?: string | null): Promise<FilmView> {
+    const path = play ? this.path(play) : [];
+    return JSON.parse(this.p().film(JSON.stringify(path))) as FilmView;
   }
 
   async prefs(): Promise<unknown> {

@@ -65,6 +65,21 @@ async fn settle(e: &Engine) {
     panic!("engine never went idle");
 }
 
+/// An earlier pick decides how `beat` goes on, and nobody comes to it having picked `exit`.
+fn nobody_goes(g: &yarner_engine::model::Graph, beat: &str, exit: usize) -> bool {
+    matches!(g.beats[beat].next, Next::Depends { .. })
+        && yarner_engine::model::origin_path(g, beat)
+            .and_then(|p| yarner_engine::model::way_with_pick(g, &p, exit))
+            .is_none()
+}
+
+/// The beat after `path`'s last (the first choice, or the way its earlier pick decides).
+fn next_on(g: &yarner_engine::model::Graph, path: &[yarner_engine::model::Hop]) -> Option<String> {
+    let exit = yarner_engine::model::decided_exit(g, path).unwrap_or(0);
+    g.follow(&path.last()?.beat, exit, None)
+        .map(|b| b.id.clone())
+}
+
 /// Advance until a beat with choices is current.
 async fn to_choice(e: &Engine, play: &str) {
     for _ in 0..200 {
@@ -231,10 +246,11 @@ async fn saves_load_back_and_retries() {
     setup(&e);
     let play = e.new_play("p").unwrap();
     let r = playtest::run(&e, &play, &fast_player(8)).await;
-    assert_eq!(r.beats, 8, "invalid replies are retried");
+    assert_eq!(r.beats, 8, "invalid replies are retried: {r:?}");
     let save = e.save(&play, "slot 1", Some(1), None).unwrap();
     let depth = e.play_view(&play).unwrap().depth;
-    playtest::run(&e, &play, &fast_player(3)).await;
+    let r = playtest::run(&e, &play, &fast_player(3)).await;
+    assert_eq!(r.beats, 3, "{r:?}");
     e.back(&play).unwrap();
     assert_eq!(e.play_view(&play).unwrap().depth, depth + 2);
     e.load(&save, &play).unwrap();
@@ -257,7 +273,7 @@ async fn saves_load_back_and_retries() {
         let (labels, n) = e.with_graph(|g| {
             let b = &g.beats[&beat];
             let labels: Vec<String> = match &b.next {
-                Next::Choices { choices } => choices.iter().map(|c| c.label.clone()).collect(),
+                Next::Choices { choices, .. } => choices.iter().map(|c| c.label.clone()).collect(),
                 _ => Vec::new(),
             };
             (labels, b.lines.len() as u32)
@@ -294,7 +310,13 @@ async fn rejoins_happen_and_graph_stays_a_dag() {
     let rejoins = e.with_graph(|g| {
         g.beats
             .values()
-            .filter(|b| matches!(b.next, Next::Rejoin { .. }))
+            .filter(|b| {
+                // Or a way that went back to where another had already led.
+                let joined = b.back.is_some()
+                    && g.follow(&b.id, 0, None)
+                        .is_some_and(|n| n.origin.as_ref().is_some_and(|o| o.0 != b.id));
+                matches!(b.next, Next::Rejoin { .. }) || joined
+            })
             .count()
     });
     // Rare by design now (a branch has its own beats first; 2026-11-21 alpha), so none
@@ -655,56 +677,70 @@ async fn choices_are_spaced_out() {
     )
     .unwrap();
     setup(&e);
+    // Never more than 3 beats in a row without one (the mock, left to it, often goes 4+).
+    const MAX: usize = 3;
+    let mut s = e.setup_view(None).settings;
+    s.story.choice_max = MAX as u32;
+    e.set_settings(s, None).unwrap();
     let play = e.new_play("p").unwrap();
     let r = playtest::run(&e, &play, &fast_player(40)).await;
     assert_eq!(r.beats, 40);
     assert!(r.choices > 0);
     let path = e.plays().into_iter().find(|p| p.id == play).unwrap().path;
     e.with_graph(|g| {
-        let choice: Vec<bool> = path
+        let kinds: String = path
             .iter()
-            .map(|h| matches!(g.beats[&h.beat].next, Next::Choices { .. }))
-            .collect();
-        for (i, w) in choice
-            .windows(yarner_engine::context::CHOICE_GAP + 1)
             .enumerate()
-        {
+            .map(|(i, h)| match &g.beats[&h.beat].next {
+                Next::Choices { .. } => 'C',
+                Next::End => 'E',
+                // On to a beat written from another way.
+                _ if path.get(i + 1).is_some_and(|n| {
+                    let o = g.beats[&n.beat].origin.as_ref();
+                    o.is_none_or(|o| o.0 != h.beat)
+                }) =>
+                {
+                    'R'
+                }
+                _ => '.',
+            })
+            .collect();
+        // Choices spaced out. Not across a rejoin: from there the beats were written on
+        // another line, counted from its own last choice.
+        let gap = yarner_engine::context::choice_gap(MAX as u32);
+        for (i, w) in kinds.as_bytes().windows(gap + 1).enumerate() {
+            if w.contains(&b'R') {
+                continue;
+            }
             assert!(
-                w.iter().filter(|c| **c).count() <= 1,
-                "choices too close at beat {i}: {choice:?}"
+                w.iter().filter(|c| **c == b'C').count() <= 1,
+                "choices too close at beat {i}: {kinds}"
+            );
+        }
+        // Never more than MAX in a row without one, likewise not across a rejoin.
+        for run in kinds.split(['C', 'E']).filter(|r| !r.contains('R')) {
+            assert!(
+                run.len() <= MAX,
+                "no choice for {} beats: {kinds}",
+                run.len()
             );
         }
     });
 }
 
+/// Nothing is made before Start: the setup isn't known till then (2026-12-06, the user:
+/// "you don't know my settings until I press start anyways, you can't read my mind").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_opening_is_ready_before_start_and_follows_setup_changes() {
+async fn nothing_is_made_before_start() {
     let dir = tempfile::tempdir().unwrap();
     let inst = install(dir.path());
     inst.create_story("pw", b"{}").unwrap();
     let story = inst.unlock("pw").unwrap().pop().unwrap();
-    let cfg = Config {
-        prefetch_after_secs: Some(0.0),
-        ..Config::default()
-    };
-    let e = Engine::open(story, MockThinfer::new(Timing::instant()), cfg).unwrap();
+    let mock = MockThinfer::new(Timing::instant());
+    let e = Engine::open(story, mock.clone(), Config::default()).unwrap();
     setup(&e);
+    tokio::time::sleep(Duration::from_millis(500)).await;
     settle(&e).await;
-    // Written ahead, unseen, with its picture made.
-    let (root, epoch) = e.with_graph(|g| {
-        let r = g.root.clone().expect("opening written during setup");
-        let b = &g.beats[&r];
-        assert!(b.pending);
-        if let yarner_engine::model::Show::New { media } = &b.show {
-            assert_eq!(
-                g.media[media].status,
-                yarner_engine::model::MediaStatus::Ready
-            );
-        }
-        (r, b.epoch)
-    });
-
-    // The author changes the story: the unseen opening is rewritten.
     e.set_prompt(
         STORY_PROMPT,
         "A different story entirely.",
@@ -712,24 +748,38 @@ async fn the_opening_is_ready_before_start_and_follows_setup_changes() {
         Scope::FromHere,
     )
     .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
     settle(&e).await;
-    e.with_graph(|g| {
-        let b = &g.beats[&root];
-        assert!(b.epoch > epoch, "rewritten after the setup changed");
-        assert!(b.pending);
-        assert!(!yarner_engine::model::is_stale(
-            g,
-            &[yarner_engine::model::Hop {
-                beat: root.clone(),
-                exit: None
-            }]
-        ));
-    });
+    assert!(
+        e.with_graph(|g| g.root.is_none()),
+        "nothing written before Start"
+    );
+    assert!(
+        mock.stats().jobs.values().all(|n| *n == 0),
+        "{:?}",
+        mock.stats().jobs
+    );
 
-    // Start: the opening is there at once.
+    // Start: the opening is written then, from the setup as it is.
     let play = e.new_play("p").unwrap();
-    assert_eq!(e.advance(&play, None).unwrap(), Advance::Moved);
-    assert_eq!(e.play_view(&play).unwrap().beat.unwrap().id, root);
+    let _ = e.advance(&play, None).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while e.play_view(&play).unwrap().beat.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the opening never came"
+        );
+        let _ = e.advance(&play, None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let root = e.with_graph(|g| g.root.clone()).expect("opening");
+    assert!(!e.with_graph(|g| yarner_engine::model::is_stale(
+        g,
+        &[yarner_engine::model::Hop {
+            beat: root.clone(),
+            exit: None
+        }]
+    )));
 }
 
 /// A screen comes whole: no beat goes on screen before its picture (or video) is made,
@@ -1041,10 +1091,12 @@ async fn waiting_text_cuts_in_and_nothing_is_thrown_away() {
 /// with nothing lost (the mock does what thinfer does).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_that_cuts_in_pauses_a_picture_which_then_finishes() {
-    use yarner_engine::backend::{Backend, ImageRequest, Job, TextRequest};
+    use yarner_engine::backend::{Backend, ImageRequest, Job, JobKind, TextRequest};
     let mock = MockThinfer::new(Timing {
         text: Duration::from_millis(20),
-        image: Duration::from_millis(500),
+        // Long enough that it's still painting when the text arrives, however slow the
+        // machine.
+        image: Duration::from_millis(3000),
         video: Duration::ZERO,
         audio: Duration::ZERO,
     });
@@ -1064,8 +1116,10 @@ async fn a_job_that_cuts_in_pauses_a_picture_which_then_finishes() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let t0 = std::time::Instant::now();
+    // Painting (out of the line) before the text cuts in.
+    while mock.queued(&picture.id).is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let text = mock
         .submit(
             Job::Text(TextRequest {
@@ -1081,14 +1135,12 @@ async fn a_job_that_cuts_in_pauses_a_picture_which_then_finishes() {
         .await
         .unwrap();
     text.done.await.unwrap();
-    // Text didn't wait for the picture's remaining ~350 ms.
-    assert!(
-        t0.elapsed() < Duration::from_millis(250),
-        "{:?}",
-        t0.elapsed()
-    );
     picture.done.await.unwrap();
+    // The text didn't wait for the picture: it finished first, the picture paused for it
+    // and then finished (by the order they finished in, not the wall clock: a busy
+    // machine once took 480 ms for the text alone).
     let s = mock.stats();
+    assert_eq!(s.finished, vec![JobKind::Text, JobKind::Image], "{s:?}");
     assert_eq!((s.paused, s.cancelled), (1, 0), "{s:?}");
 }
 
@@ -1096,7 +1148,7 @@ async fn a_job_that_cuts_in_pauses_a_picture_which_then_finishes() {
 /// are rewritten with the change before they're shown, and pictures use the new
 /// description.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_from_here_reaches_unseen_beats_and_pictures() {
+async fn a_change_from_here_keeps_whats_written_and_shapes_whats_next() {
     let dir = tempfile::tempdir().unwrap();
     let inst = install(dir.path());
     inst.create_story("pw", b"{}").unwrap();
@@ -1130,20 +1182,21 @@ async fn a_change_from_here_reaches_unseen_beats_and_pictures() {
     // A new picture on every screen from here (the test is that pictures pick up the
     // change; waiting on the mock to happen to paint one was flaky).
     let mut s = e.setup_view(Some(&play)).settings;
-    s.picture_gap = 0;
-    s.picture_max = 1;
+    s.story.picture_gap = 0;
+    s.story.picture_max = 1;
     e.set_settings(s, None).unwrap();
-    // Play on (until a picture of the new Mira comes up): nothing shown from here on
-    // was written for the old Mira.
+    // What's written stays as written (2026-11-26 alpha: rewriting it left everything
+    // after each one behind, 100 screens down to 43).
+    let written: Vec<(String, u32)> =
+        e.with_graph(|g| g.beats.values().map(|b| (b.id.clone(), b.epoch)).collect());
+    let screens = e.map(Some(&play)).nodes.len();
+    // Play on until a picture of the new Mira comes up.
     for _ in 0..80 {
         let r = playtest::run(&e, &play, &fast_player(1)).await;
         assert!(!r.gave_up, "{r:?}");
-        let v = e.play_view(&play).unwrap();
-        let b = v.beat.unwrap();
         assert!(
-            !b.stale,
-            "beat {} on screen was written before the change",
-            b.id
+            e.map(Some(&play)).nodes.len() >= screens,
+            "screens went missing"
         );
         if mock.stats().media_prompts[before..]
             .iter()
@@ -1153,8 +1206,12 @@ async fn a_change_from_here_reaches_unseen_beats_and_pictures() {
         }
     }
     settle(&e).await;
-    // Pictures pick up the new Mira (pictures for other branches, or for beats before
-    // the change, rightly keep the old one: the change is from here on).
+    e.with_graph(|g| {
+        for (id, epoch) in &written {
+            assert_eq!(g.beats[id].epoch, *epoch, "beat {id} was rewritten");
+        }
+    });
+    // Pictures written after the change pick up the new Mira.
     let sent = mock.stats().media_prompts;
     assert!(
         sent[before..].iter().any(|p| p.contains(NEW)),
@@ -1230,7 +1287,10 @@ async fn keep_going_past_an_ending() {
     // A story allowed to end this soon.
     e.set_settings(
         yarner_engine::model::Settings {
-            min_beats: 0,
+            story: yarner_engine::model::StorySettings {
+                min_beats: 0,
+                ..Default::default()
+            },
             ..Default::default()
         },
         None,
@@ -1267,10 +1327,10 @@ async fn keep_going_past_an_ending() {
     }
 }
 
-/// "Take another direction next": it applies to the beat right after this one only (a
-/// beat already written ahead is rewritten with it), not to anything further on.
+/// "Take another direction next" doesn't rewrite a next beat already written ahead (nor
+/// anything further on): what's written stays as written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_direction_for_next_applies_to_the_next_beat_only() {
+async fn a_direction_for_next_leaves_a_written_next_beat_as_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let inst = install(dir.path());
     inst.create_story("pw", b"{}").unwrap();
@@ -1306,11 +1366,7 @@ async fn a_direction_for_next_applies_to_the_next_beat_only() {
         let id = e.play_view(&play).unwrap().beat.unwrap().id;
         seen.push(e.with_graph(|g| g.beats[&id].used.contains(&rev)));
     }
-    assert_eq!(
-        seen,
-        [true, false],
-        "the next beat follows it; the one after doesn't"
-    );
+    assert_eq!(seen, [false, false], "written ahead before it, and kept");
 }
 
 /// A setup change saved while the opening is written for a reader who already pressed
@@ -1331,7 +1387,6 @@ async fn an_edit_during_the_opening_doesnt_restart_it() {
     let story = inst.unlock("pw").unwrap().pop().unwrap();
     let cfg = Config {
         tool_rounds: 0,
-        prefetch_after_secs: None,
         ..Config::default()
     };
     let e = Engine::open(story, mock.clone(), cfg).unwrap();
@@ -1400,46 +1455,159 @@ async fn a_picture_steer_reaches_every_picture_word_for_word() {
     assert!(!v.beat.map(|b| b.stale).unwrap_or(false));
 }
 
-/// A new branch plays out its own consequences: right after a fork it offers no way
-/// back into the line that was taken (2026-11-21 alpha: every untaken choice flowed
-/// straight back into it, leaving nothing to go back to).
+/// The story is one road: readers who pick differently go their own way for a while and
+/// meet again on the same screen, and where an earlier pick matters later each goes on by
+/// their own, without being asked (user, 2026-12-22: ways never came back together).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_untaken_choice_doesnt_fall_straight_back_into_the_taken_line() {
+async fn picks_open_short_ways_that_meet_again() {
+    use yarner_engine::model::{decided_exit, forks, keeps_to_picks, validate_path};
     let dir = tempfile::tempdir().unwrap();
     let inst = install(dir.path());
     inst.create_story("pw", b"{}").unwrap();
     let mock = MockThinfer::new(Timing::instant());
     let e = open(&inst, "pw", mock.clone());
     setup(&e);
-    let play = e.new_play("p").unwrap();
-    // Play well past a few decisions, taking the first choice each time, so every
-    // other choice is written ahead as an untaken branch.
-    playtest::run(&e, &play, &fast_player(12)).await;
+    e.set_depth(2);
+    let mut plays = vec![];
+    for _ in 0..4 {
+        let play = e.new_play("p").unwrap();
+        let r = playtest::run(&e, &play, &fast_player(40)).await;
+        assert!(!r.gave_up, "{r:?}");
+        plays.push(play);
+    }
     settle(&e).await;
-    let bad = e.with_graph(|g| {
-        let mut bad = vec![];
+    let paths: Vec<_> = e
+        .plays()
+        .into_iter()
+        .filter(|p| plays.contains(&p.id))
+        .map(|p| p.path)
+        .collect();
+    e.with_graph(|g| {
+        let (mut met, mut looked_back) = (0, 0);
         for b in g.beats.values() {
-            let Next::Choices { choices } = &b.next else {
+            let Some(f) = &b.back else { continue };
+            // Every way out of a choice that has gone back leads to one and the same beat.
+            if let Some(to) = g.follow(&b.id, 0, None) {
+                let others: Vec<_> = g
+                    .beats
+                    .values()
+                    .filter(|o| o.back.as_ref() == Some(f) && o.id != b.id)
+                    .filter_map(|o| g.follow(&o.id, 0, None))
+                    .collect();
+                assert!(
+                    others.iter().all(|o| o.id == to.id),
+                    "ways out of {f} split"
+                );
+                met += others.len();
+            }
+        }
+        for p in &paths {
+            assert!(validate_path(g, p));
+            assert!(keeps_to_picks(g, p), "not the way of their own pick");
+            looked_back += (1..p.len())
+                .filter(|n| decided_exit(g, &p[..*n]).is_some())
+                .count();
+            // The ways a path is on are choices behind it.
+            let (open, before) = forks(g, p);
+            for f in open.iter().chain(&before) {
+                assert!(p.iter().any(|h| h.beat == f.beat && h.exit == Some(f.exit)));
+            }
+        }
+        println!("met {met}, looked back {looked_back}");
+        assert!(met > 0, "no ways met");
+        assert!(looked_back > 0, "no earlier pick ever mattered");
+    });
+}
+
+/// A story is a line of scenes: every scene opens with its plan, and every way through a
+/// scene (its passing choices) goes on to the same next scene (2026-12-01 alpha: it
+/// hopped from scene to scene, and branches never came back together).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_way_through_a_scene_goes_on_to_the_same_next_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let mock = MockThinfer::new(Timing::instant());
+    let e = open(&inst, "pw", mock.clone());
+    setup(&e);
+    e.set_depth(3);
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(80)).await;
+    settle(&e).await;
+    let (scenes, ends, joined, split) = e.with_graph(|g| {
+        use yarner_engine::context::story_of;
+        use yarner_engine::model::{origin_path, scene_start};
+        // (scene start, story) -> the next scenes its ends went on to.
+        type Scene = (String, Vec<(String, usize)>);
+        let mut next: std::collections::HashMap<Scene, Vec<String>> = Default::default();
+        // Each end going on to a new scene of its own: (the end, the prompt it was given).
+        let mut own: std::collections::HashMap<Scene, Vec<(String, String)>> = Default::default();
+        let mut joined = 0;
+        for b in g.beats.values().filter(|b| b.ends_scene) {
+            let Some(o) = origin_path(g, &b.id) else {
                 continue;
             };
-            for exit in 0..choices.len() {
-                // The first beats of each branch: none rejoins anything.
-                let mut cur = g.follow(&b.id, exit, None);
-                for _ in 0..2 {
-                    let Some(c) = cur else { break };
-                    if matches!(c.next, Next::Rejoin { .. }) {
-                        bad.push(c.id.clone());
-                    }
-                    cur = g.follow(&c.id, 0, None);
+            let Some(i) = scene_start(g, &o) else {
+                continue;
+            };
+            if let Some(n) = g.follow(&b.id, 0, None) {
+                // What comes after a scene's end opens the next one.
+                assert!(
+                    n.scene.is_some(),
+                    "{} follows a scene's end without a plan",
+                    n.id
+                );
+                if matches!(b.next, Next::Rejoin { .. })
+                    || g.versions(&b.id, 0) != [n.id.clone()]
+                    || n.origin.as_ref().is_some_and(|x| x.0 != b.id)
+                {
+                    joined += 1;
+                }
+                let scene = (o[i].beat.clone(), story_of(g, &o[..o.len() - 1]));
+                if n.origin.as_ref().is_some_and(|x| x.0 == b.id) {
+                    own.entry(scene.clone())
+                        .or_default()
+                        .push((n.id.clone(), b.turn.clone().unwrap_or_default()));
+                }
+                let v = next.entry(scene).or_default();
+                if !v.contains(&n.id) {
+                    v.push(n.id.clone());
                 }
             }
         }
-        bad
+        // Going on to the same next scene is the storyteller's pick, among those offered
+        // (the mock takes the first): one written while another way's end was being
+        // written was offered none, and a new scene is then its own (by design). Split
+        // wrongly: an end that went on to a new scene though another was offered to it.
+        let split: Vec<_> = next
+            .iter()
+            .filter(|(_, v)| v.len() > 1)
+            .filter(|(k, v)| {
+                own.get(*k).into_iter().flatten().any(|(mine, turn)| {
+                    v.iter()
+                        .any(|other| other != mine && turn.contains(other.as_str()))
+                })
+            })
+            .map(|(_, v)| v.clone())
+            .collect();
+        // Each scene opens from the bigger story, looked at again just before it.
+        for b in g.beats.values() {
+            assert_eq!(b.arc.is_some(), b.scene.is_some(), "{}", b.id);
+            if let (Some(a), Some((_, said))) = (&b.arc, &b.arc_chat) {
+                assert!(
+                    said.contains(a),
+                    "{}: not the notes it was written from",
+                    b.id
+                );
+            }
+        }
+        let scenes = g.beats.values().filter(|b| b.scene.is_some()).count();
+        let ends = g.beats.values().filter(|b| b.ends_scene).count();
+        (scenes, ends, joined, split)
     });
-    assert!(
-        bad.is_empty(),
-        "branches rejoined right after their fork: {bad:?}"
-    );
+    assert!(scenes >= 2 && ends >= 2, "scenes {scenes}, ends {ends}");
+    assert!(split.is_empty(), "one scene went on to several: {split:?}");
+    eprintln!("scenes {scenes}, ends {ends}, joined {joined}");
 }
 
 /// A new shape only repaints: words written ahead stay (no rewrite), and pictures
@@ -1453,13 +1621,14 @@ async fn a_new_shape_repaints_without_rewriting() {
     let story = inst.unlock("pw").unwrap().pop().unwrap();
     let cfg = Config {
         tool_rounds: 0,
-        prefetch_after_secs: Some(0.0),
         ..Config::default()
     };
     let e = Engine::open(story, mock.clone(), cfg).unwrap();
     let mut events = e.subscribe();
     setup(&e);
-    // The opening is written ahead (nobody has started) with its picture.
+    // Started: the opening is written with its picture.
+    let play = e.new_play("p").unwrap();
+    let _ = e.advance(&play, None).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let painted = |e: &Engine| {
         e.with_graph(|g| {
@@ -1615,12 +1784,13 @@ async fn a_new_shape_while_painting_isnt_lost() {
     let story = inst.unlock("pw").unwrap().pop().unwrap();
     let cfg = Config {
         tool_rounds: 0,
-        prefetch_after_secs: Some(0.0),
         ..Config::default()
     };
     let e = Engine::open(story, mock.clone(), cfg).unwrap();
     let mut events = e.subscribe();
     setup(&e);
+    let play = e.new_play("p").unwrap();
+    let _ = e.advance(&play, None).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let opening = |e: &Engine| {
         e.with_graph(|g| {
@@ -1660,26 +1830,30 @@ async fn a_new_shape_while_painting_isnt_lost() {
     }
 }
 
-/// A steer makes the screens written ahead stale: while one is rewritten it says so
-/// ("writing"), never "up next" with nothing to show (2026-11-22 alpha).
+/// A steer shapes what's written from then on: the screens already written ahead stay
+/// as they are, and so does everything after them (2026-11-26 alpha: written-ahead
+/// screens rewritten one by one after a steer, each leaving what followed it behind).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_screen_being_rewritten_after_a_steer_says_writing() {
+async fn a_steer_never_rewrites_screens_written_ahead() {
     let dir = tempfile::tempdir().unwrap();
     let inst = install(dir.path());
     inst.create_story("pw", b"{}").unwrap();
-    // Timing is what's asserted: the rewrite has to be seen under way.
-    let mock = MockThinfer::new(Timing {
-        text: Duration::from_millis(300),
-        image: Duration::ZERO,
-        video: Duration::ZERO,
-        audio: Duration::ZERO,
-    });
+    let mock = MockThinfer::new(Timing::instant());
+    // Every line ends: filling in the background comes to a stop.
+    mock.end_at(10);
     let e = open(&inst, "pw", mock.clone());
     setup(&e);
     let play = e.new_play("p").unwrap();
     playtest::run(&e, &play, &fast_player(3)).await;
-    settle(&e).await;
+    e.set_fill(true);
+    for _ in 0..3 {
+        settle(&e).await;
+    }
     let here = e.play_view(&play).unwrap().beat.unwrap().id;
+    let written: Vec<(String, u32)> =
+        e.with_graph(|g| g.beats.values().map(|b| (b.id.clone(), b.epoch)).collect());
+    let screens = e.map(Some(&play)).nodes.len();
+    assert!(screens > 4, "written ahead: {screens}");
     e.set_prompt(
         "steer-test",
         "Make it rain.",
@@ -1687,52 +1861,17 @@ async fn a_screen_being_rewritten_after_a_steer_says_writing() {
         Scope::FromHere,
     )
     .unwrap();
-    // The reader waits on the next screen, which has to be rewritten.
-    let _ = e.advance(&play, Some(0));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut saw_writing = false;
-    // The rewrite on a worker (by job), from the backend's queue.
-    let rewrite_running = |q: &[yarner_engine::backend::QueueEntry]| {
-        q.iter()
-            .find(|j| j.running && j.what.as_deref().is_some_and(|w| w.starts_with("rerun ")))
-            .map(|j| j.id.clone())
-    };
-    while tokio::time::Instant::now() < deadline {
-        let q0 = rewrite_running(&e.queue().await);
-        let v = e.play_view(&play).unwrap();
-        let q1 = rewrite_running(&e.queue().await);
-        // On a worker the whole time the view was taken (waiting its turn, it's "up
-        // next", which is right).
-        let on_worker = q0.is_some() && q0 == q1;
-        let Some(b) = v.beat else { break };
-        if b.id != here {
-            break;
-        }
-        let (ready, generating, line) = match &b.next {
-            NextView::Continue {
-                ready,
-                generating,
-                line,
-                ..
-            } => (*ready, *generating, *line),
-            NextView::Choices { choices } => {
-                let c = &choices[0];
-                (c.ready, c.generating, c.line)
-            }
-            _ => break,
-        };
-        let rewriting = e.with_graph(|g| g.follow(&here, 0, None).is_some());
-        if !ready && rewriting && generating {
-            saw_writing = true;
-        }
-        assert!(
-            ready || generating || line.is_some() || !rewriting || !on_worker,
-            "a screen being rewritten showed as idle"
-        );
-        let _ = e.advance(&play, Some(0));
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    for _ in 0..5 {
+        settle(&e).await;
     }
-    assert!(saw_writing, "the rewrite was never shown as writing");
+    e.with_graph(|g| {
+        for (id, epoch) in &written {
+            assert_eq!(g.beats[id].epoch, *epoch, "beat {id} was rewritten");
+        }
+    });
+    assert!(e.map(Some(&play)).nodes.len() >= screens);
+    // The next screen is there to read at once, as written.
+    assert!(matches!(e.advance(&play, Some(0)), Ok(Advance::Moved)));
 }
 
 /// "Keep generating while I'm away": once the reader is away the story is filled out wide
@@ -1788,6 +1927,9 @@ async fn keep_generating_fills_wide_and_deep_and_stops_at_the_ends() {
                 "beat {id} has no picture"
             );
             for exit in 0..b.next.exits() {
+                if nobody_goes(g, &id, exit) {
+                    continue;
+                }
                 let c = g
                     .follow(&id, exit, None)
                     .unwrap_or_else(|| panic!("beat {id} exit {exit} never written"));
@@ -1796,7 +1938,8 @@ async fn keep_generating_fills_wide_and_deep_and_stops_at_the_ends() {
         }
         assert!(deepest > max_depth, "deepest {deepest}");
         assert!(forks >= 1, "no choice past the first was filled out");
-        assert!(endings >= 2, "endings {endings}");
+        // Lines that came back together at a scene's end share their ending.
+        assert!(endings >= 1, "endings {endings}");
         assert!(
             g.beats.len() > near,
             "{} beats, {near} before",
@@ -1857,6 +2000,9 @@ async fn keep_generating_goes_on_behind_a_reader_at_an_ending() {
                 "beat {id} has no picture"
             );
             for exit in 0..b.next.exits() {
+                if nobody_goes(g, &id, exit) {
+                    continue;
+                }
                 let c = g
                     .follow(&id, exit, None)
                     .unwrap_or_else(|| panic!("beat {id} exit {exit} never written"));
@@ -1891,6 +2037,10 @@ async fn keep_generating_reuses_the_kept_session_state() {
     };
     let e = Engine::open(story, mock.clone(), cfg).unwrap();
     setup(&e);
+    // Going on down the line just written is what keeps the session state in use.
+    let mut st = e.setup_view(None).settings;
+    st.story.fill_order = yarner_engine::model::FillOrder::Deep;
+    e.set_settings(st, None).unwrap();
     let play = e.new_play("p").unwrap();
     playtest::run(&e, &play, &fast_player(1)).await;
     settle(&e).await;
@@ -1960,7 +2110,10 @@ async fn a_storys_loras_go_with_its_pictures() {
     e.set_settings(
         yarner_engine::model::Settings {
             loras,
-            video: false,
+            story: yarner_engine::model::StorySettings {
+                video: false,
+                ..Default::default()
+            },
             ..base
         },
         None,
@@ -2152,6 +2305,48 @@ async fn someone_seen_only_in_part_gets_no_reference_picture() {
 /// Every new picture and video is written out in full by the shot step (its own turn,
 /// continuing the beat's session), and a thin one is asked again naming its gaps; a video
 /// says what moves and what's heard.
+/// What a shot makes up for someone (clothes for the occasion) is how they are from then
+/// on: the shot writes it on the state sheet, and the next shot of them is told it (2026-12-01 alpha: outfits the
+/// storyteller made up changed from one picture to the next).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_a_picture_gives_someone_is_kept_in_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let mock = MockThinfer::new(Timing::instant());
+    let e = open(&inst, "pw", mock.clone());
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    let kept = |e: &Engine| {
+        // A shot turn after the first that says how someone looks "Now", in a look an
+        // earlier shot gave them.
+        let st = mock.stats();
+        e.with_graph(|g| {
+            let looks: Vec<String> = g
+                .beats
+                .values()
+                .flat_map(|b| b.sheet.values())
+                .filter_map(|a| a.get("wearing").cloned())
+                .collect();
+            !looks.is_empty()
+                && st.shot_turns.iter().skip(1).any(|t| {
+                    t.lines()
+                        .filter_map(|l| l.trim().strip_prefix("Now: "))
+                        .any(|now| looks.iter().any(|lk| now.contains(lk.as_str())))
+                })
+        })
+    };
+    for _ in 0..6 {
+        let r = playtest::run(&e, &play, &fast_player(10)).await;
+        assert!(!r.gave_up, "{r:?}");
+        settle(&e).await;
+        if kept(&e) {
+            break;
+        }
+    }
+    assert!(kept(&e), "no shot was told a look an earlier one gave");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_pictures_and_videos_are_written_out_in_full() {
     let dir = tempfile::tempdir().unwrap();
@@ -2261,8 +2456,8 @@ async fn a_new_story_can_start_from_another_storys_setup() {
     e.put_object(None, "Tomas", "A fisherman.", refs, false, None, None)
         .unwrap();
     let mut s = e.setup_view(None).settings;
-    s.picture_max = 3;
-    s.own_choices = false;
+    s.story.picture_max = 3;
+    s.story.own_choices = false;
     e.set_settings(s.clone(), None).unwrap();
     // Play a while, and give a direction from play: it stays with this story.
     let play = e.new_play("p").unwrap();
@@ -2307,7 +2502,7 @@ async fn a_new_story_can_start_from_another_storys_setup() {
             .all(|p| p.id != yarner_engine::model::STEER_PROMPT)
     );
     assert_eq!(a.settings, b.settings);
-    assert_eq!(b.settings.picture_max, 3);
+    assert_eq!(b.settings.story.picture_max, 3);
     let names = |v: &yarner_engine::view::SetupView| {
         let mut n: Vec<String> = v.objects.iter().map(|o| o.name.clone()).collect();
         n.sort();
@@ -2533,7 +2728,7 @@ async fn narration_is_read_by_the_narrator_and_sounds_play() {
         )
         .unwrap();
     let mut s = e.setup_view(None).settings;
-    s.narrator = Some(narrator.clone());
+    s.story.narrator = Some(narrator.clone());
     e.set_settings(s, None).unwrap();
     // The storyteller never hears of the narrator's object.
     e.with_graph(|g| {
@@ -2660,12 +2855,22 @@ async fn a_video_with_its_own_sound_speaks_for_itself() {
                 .count()
         })
     };
-    for _ in 0..30 {
-        let r = playtest::run(&e, &play, &fast_player(10)).await;
+    // Up to 30 tries: who speaks and what gets filmed is the storyteller's luck. A line
+    // that ends before she speaks in one: another playthrough, another way.
+    let mut cur = play.clone();
+    for i in 0..30u64 {
+        let player = Player {
+            picker: Picker::Seeded(7 + i),
+            ..fast_player(10)
+        };
+        let r = playtest::run(&e, &cur, &player).await;
         assert!(!r.gave_up, "{r:?}");
         settle(&e).await;
         if hers(&e) > 0 {
             break;
+        }
+        if r.beats < 10 {
+            cur = e.new_play(&format!("p{i}")).unwrap();
         }
     }
     let st = mock.stats();
@@ -2694,14 +2899,26 @@ async fn a_video_with_its_own_sound_speaks_for_itself() {
 
     // A video model that makes no sound: its screens are voiced like any other.
     let mut s = e.setup_view(None).settings;
-    s.video_model = "fastwan-ti2v-5b".into();
+    s.story.video_model = "fastwan-ti2v-5b".into();
     s.video_ref_model = "fastwan-ti2v-5b".into();
     e.set_settings(s, None).unwrap();
     let before = mock.stats().audio.len();
-    let r = playtest::run(&e, &play, &fast_player(10)).await;
-    assert!(!r.gave_up, "{r:?}");
-    settle(&e).await;
-    let path = e.play_view(&play).unwrap().history;
+    // On from where it was (a line that ended: another playthrough), until something new
+    // is said.
+    for i in 0..10u64 {
+        let player = Player {
+            picker: Picker::Seeded(100 + i),
+            ..fast_player(10)
+        };
+        let r = playtest::run(&e, &cur, &player).await;
+        assert!(!r.gave_up, "{r:?}");
+        settle(&e).await;
+        if mock.stats().audio.len() > before {
+            break;
+        }
+        cur = e.new_play(&format!("q{i}")).unwrap();
+    }
+    let path = e.play_view(&cur).unwrap().history;
     e.with_graph(|g| {
         for h in &path {
             let b = &g.beats[&h.beat];
@@ -2784,4 +3001,639 @@ async fn keep_generating_goes_on_past_a_ready_screen_left_untapped() {
     assert_eq!(e.play_view(&play).unwrap().beat.unwrap().id, here);
     let deepest = deepest(&e);
     assert!(deepest > max_depth, "deepest {deepest}: filling stopped");
+}
+
+/// The shape keep generating gives a story in a fill order: (the deepest screen written,
+/// the shallowest option left unwritten), from the opening, after about `more` screens.
+async fn fill_shape(order: yarner_engine::model::FillOrder, more: usize) -> (usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let mock = MockThinfer::new(Timing::instant());
+    mock.end_at(200);
+    let story = inst.unlock("pw").unwrap().pop().unwrap();
+    let cfg = Config {
+        tool_rounds: 0,
+        away_secs: 0.0,
+        ..Config::default()
+    };
+    let e = Engine::open(story, mock.clone(), cfg).unwrap();
+    setup(&e);
+    let mut st = e.setup_view(None).settings;
+    st.story.fill_order = order;
+    e.set_settings(st, None).unwrap();
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(1)).await;
+    settle(&e).await;
+    let before = e.with_graph(|g| g.beats.len());
+    e.set_fill(true);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while e.with_graph(|g| g.beats.len()) < before + more {
+        assert!(std::time::Instant::now() < deadline, "fill stalled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    e.set_fill(false);
+    settle(&e).await;
+    e.with_graph(|g| {
+        let root = g
+            .beats
+            .values()
+            .find(|b| b.origin.is_none())
+            .map(|b| b.id.clone())
+            .expect("an opening");
+        let mut q = std::collections::VecDeque::from([(root, 0usize)]);
+        let mut seen = std::collections::HashSet::new();
+        let (mut deepest, mut missing) = (0, usize::MAX);
+        while let Some((id, d)) = q.pop_front() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            deepest = deepest.max(d);
+            for exit in 0..g.beats[&id].next.exits() {
+                match g.follow(&id, exit, None) {
+                    Some(c) => q.push_back((c.id.clone(), d + 1)),
+                    // (A way an earlier pick decides isn't an option left behind: it can
+                    // only be written once that pick's own way has come this far.)
+                    None if matches!(g.beats[&id].next, Next::Depends { .. }) => {}
+                    None => missing = missing.min(d + 1),
+                }
+            }
+        }
+        (deepest, missing)
+    })
+}
+
+/// The story's fill order decides how keep generating spreads: Far goes on down one
+/// line and leaves the options behind it unwritten; Wide fills those in first and goes
+/// less far (2026-11-24 alpha: every option but the likeliest sat unwritten for hours).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fill_order_decides_far_or_wide() {
+    use yarner_engine::model::FillOrder;
+    let deep = fill_shape(FillOrder::Deep, 30).await;
+    let balanced = fill_shape(FillOrder::Balanced, 30).await;
+    let wide = fill_shape(FillOrder::Wide, 30).await;
+    eprintln!("(deepest, shallowest unwritten): deep {deep:?} balanced {balanced:?} wide {wide:?}");
+    assert!(
+        wide.1 > deep.1,
+        "wide left an option as shallow: {wide:?} vs {deep:?}"
+    );
+    assert!(deep.0 > wide.0, "wide went as far: {wide:?} vs {deep:?}");
+    // Wide fills level by level: nothing written far below an option left behind.
+    // (A few levels of play: when a short way joins what a longer one led to, everything
+    // after it is nearer than when it was filled.)
+    assert!(wide.0 <= wide.1 + 5, "wide {wide:?}");
+}
+
+/// Keep generating goes on while a reader is there, once what they need is made: the
+/// GPU isn't left idle because someone tapped lately (2026-11-24 alpha: idle while the
+/// user played a line written far ahead). What they need still comes first (it cuts in).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_generating_goes_on_while_a_reader_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let mock = MockThinfer::new(Timing::instant());
+    mock.end_at(200);
+    let story = inst.unlock("pw").unwrap().pop().unwrap();
+    let cfg = Config {
+        tool_rounds: 0,
+        // The reader never counts as away.
+        away_secs: 1e9,
+        ..Config::default()
+    };
+    let e = Engine::open(story, mock.clone(), cfg).unwrap();
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(1)).await;
+    settle(&e).await;
+    let near = e.with_graph(|g| g.beats.len());
+    e.set_fill(true);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while e.with_graph(|g| g.beats.len()) < near + 20 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keep generating stood still with a reader there: {} beats, {near} before",
+            e.with_graph(|g| g.beats.len())
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    e.set_fill(false);
+    settle(&e).await;
+    // And the reader still moves on at once: their next screen cuts in.
+    let r = playtest::run(&e, &play, &fast_player(3)).await;
+    assert_eq!(r.beats, 3);
+}
+
+/// Every picture keeps what was sent to make it, word for word; one can be made again
+/// in place, with the prompt changed (sent as is) or not, and an earlier take put back.
+/// The beat stays as it is (2026-11-25, user: "some really strange picture shows up").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_picture_on_screen_can_be_tried_again_and_put_back() {
+    use yarner_engine::model::MediaStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    // Pictures take a while: the new take is still being made as the reader goes on.
+    let mock = MockThinfer::new(Timing {
+        image: Duration::from_millis(300),
+        ..Timing::instant()
+    });
+    let e = open(&inst, "pw", mock.clone());
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(3)).await;
+    settle(&e).await;
+    let v = e.play_view(&play).unwrap();
+    let beat = v.beat.as_ref().unwrap();
+    let words: Vec<String> = beat.lines.iter().map(|l| l.text.clone()).collect();
+    let shown = beat.screen.clone().expect("a picture on screen");
+    assert_eq!(shown.status, MediaStatus::Ready);
+    let id = shown.id.clone();
+    // What was sent is kept, word for word.
+    let a = e.media_about(&id).unwrap();
+    let sent = a.sent.clone().expect("the prompt it was sent with");
+    assert!(
+        mock.stats().media_prompts.contains(&sent.prompt),
+        "kept prompt isn't what the generator got: {}",
+        sent.prompt
+    );
+    let first = e.with_graph(|g| g.media[&id].blob.clone()).unwrap();
+
+    // Again with the author's own prompt: it goes as it is, nothing added. The take on
+    // screen stays meanwhile, and the reader plays on: nothing waits for the new one.
+    let own = "A lighthouse at dawn, wide shot, no people.".to_string();
+    let here = beat.id.clone();
+    e.retry_media(&id, Some(own.clone())).unwrap();
+    assert!(e.retry_media(&id, None).is_err(), "twice at once");
+    e.with_graph(|g| {
+        let m = &g.media[&id];
+        assert_eq!(
+            m.status,
+            MediaStatus::Ready,
+            "the take on screen was taken down"
+        );
+        assert_eq!(m.blob.as_deref(), Some(first.as_str()));
+    });
+    assert!(e.media_about(&id).unwrap().redoing);
+    let r = playtest::run(&e, &play, &fast_player(2)).await;
+    assert_eq!(r.beats, 2, "the reader couldn't go on: {r:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while e.with_graph(|g| g.media[&id].made.tries) == 0 {
+        assert!(std::time::Instant::now() < deadline, "never made again");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(mock.stats().media_prompts.contains(&own));
+    let a = e.media_about(&id).unwrap();
+    assert!(!a.redoing);
+    assert_eq!(
+        a.sent.as_ref().map(|s| s.prompt.as_str()),
+        Some(own.as_str())
+    );
+    assert_eq!(a.earlier, vec![Some(sent.prompt.clone())]);
+    e.with_graph(|g| {
+        let b = &g.beats[&here];
+        let now: Vec<String> = b.lines.iter().map(|l| l.text.clone()).collect();
+        assert_eq!(now, words, "the beat was rewritten");
+        assert_eq!(
+            yarner_engine::view::MediaView::of(&g.media[&id]).take,
+            1,
+            "the page can't tell the new take from the old"
+        );
+    });
+    let second = e.with_graph(|g| g.media[&id].blob.clone()).unwrap();
+    assert_ne!(second, first);
+
+    // The first take back; the second goes among the earlier ones.
+    e.put_back_media(&id, 0).unwrap();
+    e.with_graph(|g| {
+        let m = &g.media[&id];
+        assert_eq!(m.blob.as_deref(), Some(first.as_str()));
+        assert_eq!(m.made.earlier.len(), 1);
+        assert_eq!(m.made.earlier[0].blob, second);
+    });
+    let a = e.media_about(&id).unwrap();
+    assert_eq!(a.sent.map(|s| s.prompt), Some(sent.prompt));
+    // And it all survives reopening the story.
+    drop(e);
+    let e = open(&inst, "pw", mock.clone());
+    let a = e.media_about(&id).unwrap();
+    assert_eq!(a.earlier, vec![Some(own)]);
+}
+
+/// The map lists the options not written yet, so a choice with only one side written
+/// shows as a fork (2026-11-24 alpha: such a choice looked like a plain line on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_map_shows_options_not_written_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let mock = MockThinfer::new(Timing::instant());
+    let e = open(&inst, "pw", mock.clone());
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(12)).await;
+    settle(&e).await;
+    let map = e.map(Some(&play));
+    e.with_graph(|g| {
+        // Exactly the exits with nothing behind them, among the beats on the map.
+        let on_map: std::collections::HashSet<&str> =
+            map.nodes.iter().map(|n| n.id.as_str()).collect();
+        let mut want: Vec<(String, usize)> = vec![];
+        for id in &on_map {
+            let b = &g.beats[*id];
+            for exit in 0..b.next.exits() {
+                if g.versions(id, exit).is_empty() {
+                    want.push((id.to_string(), exit));
+                }
+            }
+        }
+        want.sort();
+        assert_eq!(map.unwritten, want);
+        assert!(
+            !want.is_empty(),
+            "12 beats ahead-written only on the likeliest line, and no option left unwritten?"
+        );
+        for (id, exit) in &map.unwritten {
+            assert!(
+                !map.edges.iter().any(|x| &x.from == id && x.exit == *exit),
+                "{id} exit {exit} is drawn as written"
+            );
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_map_shows_what_is_being_made_right_now() {
+    use yarner_engine::model::MediaKind;
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    // Long enough to be seen being made between looks, however busy the machine.
+    let mock = MockThinfer::new(Timing {
+        image: Duration::from_millis(2000),
+        ..Timing::instant()
+    });
+    let e = open(&inst, "pw", mock.clone());
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(2)).await;
+    settle(&e).await;
+    let map = e.map(Some(&play));
+    assert!(map.writing.is_empty() && map.nodes.iter().all(|n| n.making.is_empty()));
+    // A picture on screen made again: its beat shows it being made, then not.
+    let v = e.play_view(&play).unwrap();
+    let beat = v.beat.as_ref().unwrap().id.clone();
+    let media = v.beat.as_ref().unwrap().screen.as_ref().unwrap().id.clone();
+    e.retry_media(&media, None).unwrap();
+    let t0 = std::time::Instant::now();
+    let mut seen = false;
+    while t0.elapsed() < Duration::from_secs(10) {
+        let m = e.map(Some(&play));
+        // Being written now is always among what's wanted.
+        assert!(m.writing.iter().all(|w| m.generating.contains(w)));
+        if m.nodes.iter().any(|n| {
+            n.making == vec![MediaKind::Image] && (n.id == beat || n.thumb.as_ref() == Some(&media))
+        }) {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the picture being made never showed on the map");
+    settle(&e).await;
+    assert!(e.map(Some(&play)).nodes.iter().all(|n| n.making.is_empty()));
+}
+
+/// Redoing the beat on screen keeps what was written after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redo_keeps_whats_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let e = open(&inst, "pw", MockThinfer::new(Timing::instant()));
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(3)).await;
+    settle(&e).await;
+    let here = e.play_view(&play).unwrap().beat.unwrap().id;
+    let path = e.plays().into_iter().find(|p| p.id == play).unwrap().path;
+    let next = |e: &Engine| e.with_graph(|g| next_on(g, &path));
+    let after = next(&e).expect("written ahead");
+    let epoch = e.with_graph(|g| g.beats[&here].epoch);
+    e.rerun(&play, Some(("she lies about the key".into(), Scope::Here)))
+        .unwrap();
+    settle(&e).await;
+    assert_eq!(e.with_graph(|g| g.beats[&here].epoch), epoch + 1, "redone");
+    // What was after it stays, unless the storyteller ended the scene into another line
+    // this time (a rejoin: then that line is what comes next, by design).
+    match e.with_graph(|g| g.beats[&here].next.clone()) {
+        yarner_engine::model::Next::Rejoin { beat } => {
+            assert_eq!(
+                next(&e).as_deref(),
+                Some(beat.as_str()),
+                "on to the line it rejoins"
+            )
+        }
+        n => assert_eq!(
+            next(&e).as_deref(),
+            Some(after.as_str()),
+            "what was after it stays (its next now: {n:?})"
+        ),
+    }
+}
+
+/// "Delete after this" and "delete this and after": what's deleted goes off the map and
+/// is written again as it's needed; a reader (or save) left on a deleted screen is told,
+/// and goes back to the closest one still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_from_a_screen_and_finding_your_way_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let e = open(&inst, "pw", MockThinfer::new(Timing::instant()));
+    setup(&e);
+    let author = e.new_play("author").unwrap();
+    playtest::run(&e, &author, &fast_player(3)).await;
+    settle(&e).await;
+    // Another reader, further on along the same line.
+    let reader = e.new_play("reader").unwrap();
+    let path = e.plays().into_iter().find(|p| p.id == author).unwrap().path;
+    let here = path.last().unwrap().beat.clone();
+    e.jump(&reader, &here, Some(path.clone())).unwrap();
+    playtest::run(&e, &reader, &fast_player(2)).await;
+    settle(&e).await;
+    let after = e.with_graph(|g| next_on(g, &path)).unwrap();
+    assert!(e.play_view(&reader).unwrap().deleted.is_none());
+
+    // Delete after this: the next screen goes, the author stays here, and it's written
+    // again.
+    e.delete_from(&author, false).unwrap();
+    let v = e.play_view(&author).unwrap();
+    assert_eq!(v.beat.unwrap().id, here);
+    assert!(v.deleted.is_none());
+    assert!(!e.map(Some(&author)).nodes.iter().any(|n| n.id == after));
+    settle(&e).await;
+    let again = e.with_graph(|g| next_on(g, &path));
+    assert!(again.is_some_and(|a| a != after), "written again");
+    // The other reader was past it: told, and taken back to here.
+    assert_eq!(e.play_view(&reader).unwrap().deleted, Some(path.len()));
+    e.to_remaining(&reader).unwrap();
+    let v = e.play_view(&reader).unwrap();
+    assert!(v.deleted.is_none());
+    assert_eq!(v.beat.unwrap().id, here);
+
+    // Delete this and after: the author goes back to the screen before.
+    let before = path[path.len() - 2].beat.clone();
+    e.delete_from(&author, true).unwrap();
+    let v = e.play_view(&author).unwrap();
+    assert_eq!(v.beat.unwrap().id, before);
+    assert!(!e.map(Some(&author)).nodes.iter().any(|n| n.id == here));
+    assert_eq!(e.play_view(&reader).unwrap().deleted, Some(path.len() - 1));
+    // Not the opening itself.
+    let opener = e.new_play("o").unwrap();
+    assert!(e.delete_from(&opener, true).is_err());
+}
+
+/// Objects stay in the order they were added (an edit doesn't move one), not by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn objects_keep_the_order_they_were_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let e = open(&inst, "pw", MockThinfer::new(Timing::instant()));
+    for name in ["Zed", "Amy", "Moss"] {
+        e.put_object(None, name, "someone", vec![], false, None, None)
+            .unwrap();
+        // Distinct times (ordered by when each was added).
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let zed = e.setup_view(None).objects[0].id.clone();
+    e.put_object(Some(&zed), "Zed", "someone else", vec![], false, None, None)
+        .unwrap();
+    let names: Vec<String> = e
+        .setup_view(None)
+        .objects
+        .into_iter()
+        .map(|o| o.name)
+        .collect();
+    assert_eq!(names, ["Zed", "Amy", "Moss"]);
+}
+
+/// Whatever a reader and author do (moves, own choices, steers, setup changes, redos,
+/// forks, going back, failures, pausing), a reader waiting on the next screen always
+/// has something being made for it: never "waiting…" with no work (2026-11-21 alpha).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_reader_always_has_work_under_way() {
+    // Three readers' worth of chaos at once (each its own story): mostly waiting, so
+    // side by side keeps the test quick.
+    tokio::join!(chaos_play(1, 60), chaos_play(2, 60), chaos_play(3, 60));
+}
+
+async fn chaos_play(seed: u64, steps: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let mock = MockThinfer::new(Timing {
+        text: Duration::from_millis(15),
+        image: Duration::from_millis(25),
+        video: Duration::from_millis(25),
+        audio: Duration::from_millis(5),
+    });
+    mock.end_at(14);
+    let e = open(&inst, "pw", mock.clone());
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    // A stall shorter than this is the scheduler not having ticked yet.
+    let grace = Duration::from_millis(1500);
+    let mut stalled_since: Option<(std::time::Instant, Vec<String>)> = None;
+    let check = |e: &Engine, since: &mut Option<(std::time::Instant, Vec<String>)>, what: &str| {
+        let s = e.stalls();
+        if s.is_empty() {
+            *since = None;
+            return;
+        }
+        match since {
+            Some((t, was)) if t.elapsed() > grace => {
+                panic!(
+                    "seed {seed}: stalled {:?} after {what}: {was:?}",
+                    t.elapsed()
+                )
+            }
+            Some(_) => {}
+            None => *since = Some((std::time::Instant::now(), s)),
+        }
+    };
+    let mut paused = false;
+    for step in 0..steps {
+        let here = e.play_view(&play).unwrap().beat.map(|b| b.id);
+        let r = rnd(100);
+        let what = match (r, &here) {
+            (0..=4, _) => {
+                e.set_prompt(
+                    STORY_PROMPT,
+                    &format!("{STORY} Take {step}."),
+                    None,
+                    Scope::FromHere,
+                )
+                .unwrap();
+                "setup change"
+            }
+            (5..=9, Some(h)) => {
+                e.set_prompt(
+                    yarner_engine::model::STEER_PROMPT,
+                    &format!("a storm rolls in ({step})"),
+                    Some(h.clone()),
+                    Scope::FromHere,
+                )
+                .unwrap();
+                "steer"
+            }
+            (10..=13, Some(h)) => {
+                e.set_prompt(
+                    &format!("next:{h}"),
+                    "a stranger knocks",
+                    Some(h.clone()),
+                    Scope::Next,
+                )
+                .unwrap();
+                "steer next"
+            }
+            (14..=17, Some(_)) => {
+                let _ = e.add_choice(&play, &format!("Do something odd {step}"));
+                "own choice"
+            }
+            (18..=20, Some(_)) => {
+                let _ = e.rerun(&play, None);
+                "rerun"
+            }
+            (21..=22, Some(_)) => {
+                let _ = e.fork(&play, None);
+                "fork"
+            }
+            (23..=26, Some(_)) => {
+                e.back(&play).unwrap();
+                "back"
+            }
+            (27..=29, _) => {
+                mock.fail_media(1 + rnd(3) as u32);
+                "failing pictures"
+            }
+            (30..=31, Some(_)) => {
+                let _ = e.delete_from(&play, false);
+                "delete after"
+            }
+            (32..=33, _) => {
+                paused = !paused;
+                e.set_paused(paused);
+                "pause toggle"
+            }
+            (34..=35, _) => {
+                e.deactivate(&play);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                e.activate(&play);
+                "away and back"
+            }
+            _ => "move",
+        };
+        if paused && rnd(3) == 0 {
+            paused = false;
+            e.set_paused(false);
+        }
+        // Then move on: the screen's choice at random, waiting out what isn't ready.
+        let exits = match e.play_view(&play).unwrap().beat.map(|b| b.next) {
+            Some(NextView::Choices { choices }) => choices.len() as u64,
+            Some(NextView::End) => {
+                let _ = e.keep_going(&play);
+                1
+            }
+            _ => 1,
+        };
+        let exit = rnd(exits.max(1)) as usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while let Ok(Advance::Waiting) = e.advance(&play, Some(exit)) {
+            if paused {
+                paused = false;
+                e.set_paused(false);
+            }
+            check(&e, &mut stalled_since, what);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "seed {seed}: stuck after {what} (stalls {:?})",
+                e.stalls()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stalled_since = None;
+    }
+}
+
+/// A story marked finished writes nothing new (unwritten screens stay so, edits that
+/// write are refused) but still paints what's written; it stays finished when opened
+/// again, and unmarked it's written on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_story_writes_nothing_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst = install(dir.path());
+    inst.create_story("pw", b"{}").unwrap();
+    let mock = MockThinfer::new(Timing::instant());
+    let e = open(&inst, "pw", mock.clone());
+    setup(&e);
+    let play = e.new_play("p").unwrap();
+    playtest::run(&e, &play, &fast_player(3)).await;
+    // Mid-work: marked finished while what's ahead is being written and painted.
+    e.set_finished(true).unwrap();
+    settle(&e).await;
+    assert!(e.play_view(&play).unwrap().finished);
+    // Pictures still made: reading on below waits on none (each screen needs its own).
+    let beats = e.with_graph(|g| g.beats.len());
+    // Read on as far as it's written: there it ends, never waits.
+    let mut ended = false;
+    for _ in 0..200 {
+        match e.advance(&play, Some(0)).unwrap() {
+            Advance::Moved => {}
+            Advance::Ended => {
+                ended = true;
+                break;
+            }
+            Advance::Waiting => panic!("waits on a finished story"),
+        }
+    }
+    assert!(ended, "never reached the end of what's written");
+    assert!(e.stalls().is_empty(), "{:?}", e.stalls());
+    assert!(e.rerun(&play, None).is_err());
+    assert!(e.fork(&play, None).is_err());
+    assert!(e.add_choice(&play, "Run").is_err());
+    settle(&e).await;
+    assert_eq!(
+        e.with_graph(|g| g.beats.len()),
+        beats,
+        "nothing new written"
+    );
+    drop(e);
+
+    let e = open(&inst, "pw", mock);
+    assert!(e.finished(), "still finished when opened again");
+    e.compact().unwrap();
+    drop(e);
+    let e = open(&inst, "pw", MockThinfer::new(Timing::instant()));
+    assert!(e.finished(), "still finished after compacting");
+    e.set_finished(false).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match e.advance(&play, Some(0)) {
+            Ok(Advance::Moved) => break,
+            Ok(Advance::Waiting) => {}
+            other => panic!("not written on: {other:?}"),
+        }
+        assert!(std::time::Instant::now() < deadline, "not written on");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(e.with_graph(|g| g.beats.len()) > beats);
 }

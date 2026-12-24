@@ -2,11 +2,11 @@
 // set up, export, lock. Playing keeps no hidden place: where you are lasts until you
 // leave, unless you save it.
 
-import type { StoryInfo } from "../api.ts";
-import { keepControl } from "../keep.ts";
+import type { Kind, StoryInfo } from "../api.ts";
+import { storyKeep } from "../keep.ts";
 import { slotGrid } from "../play/overlays.ts";
 import type { Nav } from "../main.ts";
-import type { Source } from "../source.ts";
+import type { Editor, Source } from "../source.ts";
 import { action, h, modal, onCleanup, signal, toast, untrack, type Signal } from "../ui.ts";
 import { openExport } from "./export.ts";
 import { forgetStory } from "./title.ts";
@@ -143,7 +143,11 @@ function homeCard(src: Source, nav: Nav, i: StoryInfo, newPlay: () => Promise<vo
         ? h("button", { class: "menu-item", onClick: () => nav.go({ to: "setup" }) }, "Setup")
         : null,
       src.edit
-        ? h("button", { class: "menu-item", onClick: () => openExport(src, i.title) }, "Export")
+        ? h(
+            "button",
+            { class: "menu-item", onClick: () => openExport(src, i.title, "story") },
+            "Export",
+          )
         : null,
       src.edit
         ? h(
@@ -151,7 +155,7 @@ function homeCard(src: Source, nav: Nav, i: StoryInfo, newPlay: () => Promise<vo
             {
               class: "menu-item",
               title: "Start over in a new story with this one's setup (this one stays)",
-              onClick: () => openNewFromSetup(src, nav, i.title),
+              onClick: () => openNewFromSetup(src, nav, i.title, "story"),
             },
             "New story from this setup",
           )
@@ -161,33 +165,81 @@ function homeCard(src: Source, nav: Nav, i: StoryInfo, newPlay: () => Promise<vo
             "button",
             {
               class: "menu-item",
-              title: "Back to your list of stories (this one stays open)",
+              title: "Back to your list (this one stays open)",
               onClick: () => nav.go({ to: "title" }),
             },
-            "All stories",
+            "All stories and movies",
           )
         : null,
+      src.edit ? finishedToggle(src.edit, i, "story") : null,
       h("button", { class: "menu-item", onClick: () => void nav.lock() }, "Lock"),
       src.edit
         ? h(
             "button",
             {
               class: "menu-item danger",
-              onClick: () => openDelete(src, nav, i.title),
+              onClick: () => openDelete(src, nav, i.title, "story"),
             },
             "Delete story",
           )
         : null,
     ),
-    src.edit ? keepControl(src.edit, () => src.info()) : null,
+    src.edit ? storyKeep(src.edit, () => src.info()) : null,
   );
 }
 
 /**
- * A new, empty story with this one's setup: prompts, characters and their pictures,
- * settings. Directions given during play and the story so far stay here.
+ * Mark it finished (nothing new is written or made: unwritten choices stay shut, what's
+ * written is still painted), or carry on.
  */
-export function openNewFromSetup(src: Source, nav: Nav, title: string) {
+export function finishedToggle(ed: Editor, i: StoryInfo, kind: Kind): Node {
+  const on = signal(!!i.finished);
+  return action(
+    () => (on() ? (kind !== "story" ? "Carry on making it" : "Carry on writing") : "Mark finished"),
+    async () => {
+      const next = !on();
+      await ed.setFinished(next);
+      on.set(next);
+      toast(
+        next
+          ? `Marked finished: nothing new is ${kind !== "story" ? "made" : "written"}.`
+          : `Not finished any more: it's ${kind !== "story" ? "made" : "written"} on.`,
+      );
+    },
+    {
+      class: "menu-item finished-toggle",
+      title: () =>
+        on()
+          ? `Go on ${kind !== "story" ? "making" : "writing"} it`
+          : `Stop ${kind !== "story" ? "making" : "writing"} anything new: it ends where it's ${kind !== "story" ? "made" : "written"}`,
+    },
+  );
+}
+
+/** What's said of each kind when copying or deleting one. */
+const WORDS: Record<Kind, { copied: string; gone: string }> = {
+  story: {
+    copied:
+      "A fresh story that starts with this one's setup: the story and style prompts, every character and place with their pictures, and the settings. Nothing written or played comes along, and this story stays as it is.",
+    gone: "every beat, picture, video and save",
+  },
+  movie: {
+    copied:
+      "A fresh movie that starts with this one's setup: what it's about, its style, the whole cast with their pictures and voices, and the settings. No clips come along, and this movie stays as it is.",
+    gone: "every clip and its plan",
+  },
+  radio: {
+    copied:
+      "A fresh station with this one's vibe, its recording and its settings. No songs come along, and this station stays as it is.",
+    gone: "every song in its library",
+  },
+};
+
+/**
+ * A new, empty story or movie (the same kind) with this one's setup: prompts, cast and
+ * their pictures, settings. What was made from it stays here.
+ */
+export function openNewFromSetup(src: Source, nav: Nav, title: string, kind: Kind) {
   const name = signal(title ? `${title} (new)` : "");
   const pass = signal("");
   const confirm = signal("");
@@ -208,15 +260,11 @@ export function openNewFromSetup(src: Source, nav: Nav, title: string) {
         onInput: (e: Event) => s.set((e.target as HTMLInputElement).value),
       }),
     );
-  modal("New story from this setup", (close) =>
+  modal(`New ${kind} from this setup`, (close) =>
     h(
       "form",
       { class: "form", onSubmit: (e: Event) => e.preventDefault() },
-      h(
-        "p",
-        null,
-        "A fresh story that starts with this one's setup: the story and style prompts, every character and place with their pictures, and the settings. Nothing written or played comes along, and this story stays as it is.",
-      ),
+      h("p", null, WORDS[kind].copied),
       field("Title", name, { name: "copy-title", placeholder: "Untitled" }),
       field("Passphrase", pass, {
         type: "password",
@@ -231,16 +279,16 @@ export function openNewFromSetup(src: Source, nav: Nav, title: string) {
       h(
         "p",
         { class: "muted small" },
-        "Use this story's passphrase to keep both in one list. Forget it and the new story is gone for good.",
+        `Use this ${kind}'s passphrase to keep both in one list. Forget it and the new ${kind} is gone for good.`,
       ),
       () =>
         pass() || confirm() ? h("p", { class: "muted small" }, problem() ?? "Looks good.") : null,
       action(
-        "Create story",
+        `Create ${kind}`,
         async () => {
           const r = await src.edit!.newFromSetup(name().trim() || "Untitled", pass());
           close();
-          toast("New story made from this setup.");
+          toast(`New ${kind} made from this setup.`);
           nav.open(r.handle, { to: "setup" });
         },
         { class: "primary", type: "submit", disabled: () => !!problem() },
@@ -249,10 +297,10 @@ export function openNewFromSetup(src: Source, nav: Nav, title: string) {
   );
 }
 
-/** Delete the story: its passphrase, typed again, confirms it. */
-function openDelete(src: Source, nav: Nav, title: string) {
+/** Delete the story or movie: its passphrase, typed again, confirms it. */
+export function openDelete(src: Source, nav: Nav, title: string, kind: Kind) {
   const pass = signal("");
-  modal("Delete story", (close) =>
+  modal(`Delete ${kind}`, (close) =>
     h(
       "form",
       {
@@ -262,7 +310,7 @@ function openDelete(src: Source, nav: Nav, title: string) {
       h(
         "p",
         null,
-        `This deletes "${title || "Untitled"}" for good: every beat, picture, video and save. There is no undo.`,
+        `This deletes "${title || "Untitled"}" for good: ${WORDS[kind].gone}. There is no undo.`,
       ),
       h(
         "label",
@@ -283,7 +331,13 @@ function openDelete(src: Source, nav: Nav, title: string) {
           await src.edit!.deleteStory(pass());
           if (handle) forgetStory(handle);
           close();
-          toast("Story deleted.");
+          toast(
+            kind === "movie"
+              ? "Movie deleted."
+              : kind === "radio"
+                ? "Station deleted."
+                : "Story deleted.",
+          );
           await nav.lock();
         },
         { class: "danger", type: "submit", disabled: () => !pass() },

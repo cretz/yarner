@@ -19,6 +19,13 @@ function shapeTiles(frame?: [number, number]) {
   ROW = H + 20;
 }
 const GOLD = "#e8c27a";
+/** A picture, video or voice being made for a beat. */
+const MAKING = "#8fd3c1";
+const MAKING_WORD: Record<string, string> = {
+  image: "picture",
+  video: "video",
+  audio: "voice",
+};
 
 // Decoded thumbnails, in memory only (a video's is a frame drawn from it; null: none).
 const thumbs = new Map<string, HTMLImageElement | HTMLCanvasElement | null>();
@@ -189,16 +196,22 @@ function wantThumb(url: string, video: boolean) {
 }
 
 /** A small film mark in a tile's corner: this screen is a video. */
-function videoMark(ctx: CanvasRenderingContext2D, x: number, y: number) {
-  ctx.fillStyle = "rgba(8,9,13,0.75)";
+/** A video's mark, centered over (cx, bottom) and scaled by k: above its spot on the map,
+ *  seen at any zoom (2026-11-29 alpha: "add an icon above map spots that have video"). */
+function videoMark(ctx: CanvasRenderingContext2D, cx: number, bottom: number, k: number) {
+  const w = 24 * k;
+  const hh = 16 * k;
+  const x = cx - w / 2;
+  const y = bottom - hh;
+  ctx.fillStyle = "#e86a6a";
   ctx.beginPath();
-  ctx.roundRect(x, y, 22, 16, 4);
+  ctx.roundRect(x, y, w, hh, 4 * k);
   ctx.fill();
-  ctx.fillStyle = "#e9e5dc";
+  ctx.fillStyle = "#ffffff";
   ctx.beginPath();
-  ctx.moveTo(x + 8, y + 4);
-  ctx.lineTo(x + 16, y + 8);
-  ctx.lineTo(x + 8, y + 12);
+  ctx.moveTo(x + 9 * k, y + 4 * k);
+  ctx.lineTo(x + 17 * k, y + 8 * k);
+  ctx.lineTo(x + 9 * k, y + 12 * k);
   ctx.closePath();
   ctx.fill();
 }
@@ -213,7 +226,10 @@ interface Layout {
   nodes: Laid[];
   byId: Map<string, Laid>;
   edges: { a: Laid; b: Laid; e: MapEdge; path: boolean }[];
-  ghosts: { from: Laid; exit: number }[];
+  /** Exits wanted: being written now (`now`), or lined up for it. */
+  ghosts: { from: Laid; exit: number; now: boolean }[];
+  /** Options not written yet (not being written either): a faint stub each. */
+  stubs: { from: Laid; exit: number }[];
   current: Laid | null;
 }
 
@@ -291,13 +307,18 @@ export function layout(m: MapView): Layout {
         a.n.path_index != null && b.n.path_index != null && b.n.path_index === a.n.path_index + 1;
       return { a, b, e, path };
     });
+  const writing = new Set((m.writing ?? []).map(([f, e]) => `${f}|${e}`));
   const ghosts = m.generating
     .filter(([from]) => byId.has(from))
+    .map(([from, exit]) => ({ from: byId.get(from)!, exit, now: writing.has(`${from}|${exit}`) }));
+  const busy = new Set(m.generating.map(([f, e]) => `${f}|${e}`));
+  const stubs = (m.unwritten ?? [])
+    .filter(([from, exit]) => byId.has(from) && !busy.has(`${from}|${exit}`))
     .map(([from, exit]) => ({ from: byId.get(from)!, exit }));
   let current: Laid | null = null;
   for (const l of nodes)
     if (l.n.path_index != null && (!current || l.n.path_index > current.n.path_index!)) current = l;
-  return { nodes, byId, edges, ghosts, current };
+  return { nodes, byId, edges, ghosts, stubs, current };
 }
 
 export interface MapOpts {
@@ -402,12 +423,30 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
     }
   };
   void fetchMap();
+  // At most every 600 ms, and never put off: a steady stream of events (a story being
+  // filled in) used to keep pushing the refresh back, so the map sat still.
   let refetch = 0;
+  const soon = () => {
+    if (refetch) return;
+    refetch = window.setTimeout(() => {
+      refetch = 0;
+      void fetchMap();
+    }, 600);
+  };
+  // What's being made changes with the queue (a job starting or finishing).
+  let jobs = "";
   onCleanup(
     src.subscribe(play, (m) => {
-      if (m.type === "queue" || m.type === "error") return;
-      clearTimeout(refetch);
-      refetch = window.setTimeout(fetchMap, 500);
+      if (m.type === "error") return;
+      if (m.type === "queue") {
+        const now = m.jobs
+          .map((j) => `${j.id}:${j.running ? 1 : 0}`)
+          .sort()
+          .join(",");
+        if (now === jobs) return;
+        jobs = now;
+      }
+      soon();
     }),
   );
 
@@ -426,8 +465,10 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
   const drawNode = (l: Laid, detail: boolean) => {
     const n = l.n;
     const isCur = L!.current === l;
-    ctx.globalAlpha = n.pending ? 0.45 : n.seen ? 1 : 0.75;
-    ctx.fillStyle = "#181b24";
+    // Tiles stand out from the background, lines between them too (2026-11-29 alpha:
+    // "too dark like the background, hard to see the flowchart").
+    ctx.globalAlpha = n.pending ? 0.65 : n.seen ? 1 : 0.9;
+    ctx.fillStyle = "#2e3548";
     ctx.beginPath();
     ctx.roundRect(l.x, l.y, W, H, 8);
     ctx.fill();
@@ -470,11 +511,15 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
       : hover === l
         ? "#cfd6e4"
         : n.pending
-          ? "#5b6170"
-          : "#3a3f4d";
+          ? "#8a92a6"
+          : "#737c93";
     ctx.stroke();
     ctx.setLineDash([]);
-    if (detail && n.video) videoMark(ctx, l.x + 5, l.y + 5);
+    if (n.video) {
+      // Never smaller on screen than at full size.
+      const k = Math.max(1, 0.7 / s);
+      videoMark(ctx, l.x + W / 2, l.y - 3 * k, k);
+    }
     if (n.ending && !hide) {
       ctx.beginPath();
       ctx.roundRect(l.x + 4, l.y + 4, W - 8, H - 8, 5);
@@ -488,6 +533,26 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
         ctx.fillText("END", l.x + W - 28, l.y + 8);
       }
     }
+    // Its picture, video or voices being made now: a pulsing ring and what it is.
+    if (n.making?.length) {
+      ctx.beginPath();
+      ctx.roundRect(l.x - 3, l.y - 3, W + 6, H + 6, 10);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = MAKING;
+      ctx.globalAlpha = 0.45 + 0.45 * Math.sin(clock / 260);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      if (s > 0.4) {
+        const word = n.making.map((k) => MAKING_WORD[k]).join(" + ");
+        ctx.font = "bold 9px system-ui, sans-serif";
+        const tw = ctx.measureText(word).width;
+        ctx.fillStyle = "rgba(8,9,13,0.8)";
+        ctx.fillRect(l.x + W - tw - 12, l.y + 4, tw + 8, 14);
+        ctx.fillStyle = MAKING;
+        ctx.textBaseline = "middle";
+        ctx.fillText(word, l.x + W - tw - 8, l.y + 11);
+      }
+    }
     if (isCur) {
       ctx.shadowColor = GOLD;
       ctx.shadowBlur = 18;
@@ -498,7 +563,9 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
     }
   };
 
+  let clock = 0;
   const draw = (now: number) => {
+    clock = now;
     const t0 = performance.now();
     const dpr = devicePixelRatio || 1;
     const w = canvas.clientWidth;
@@ -530,10 +597,10 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
       curve(ed.e.rejoin ? rejoin : ed.path ? onPath : plain, ed.a, ed.b);
     }
     ctx.lineWidth = 1.5;
-    ctx.strokeStyle = "#353a48";
+    ctx.strokeStyle = "#6a7389";
     ctx.stroke(plain);
     ctx.setLineDash([6, 6]);
-    ctx.strokeStyle = "#7c8fb8";
+    ctx.strokeStyle = "#9db0dc";
     ctx.stroke(rejoin);
     ctx.setLineDash([]);
     ctx.lineWidth = 3;
@@ -558,6 +625,26 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
     const detail = s > 0.28;
     for (const l of L.nodes) if (inView(l.x, l.y, l.x + W, l.y + H)) drawNode(l, detail);
 
+    // Options not written yet: a faint, still stub with an open end.
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "rgba(180, 188, 205, 0.6)";
+    ctx.setLineDash([3, 5]);
+    ctx.lineDashOffset = 0;
+    for (const g of L.stubs) {
+      const { x, y } = g.from;
+      if (!inView(x, y, x + COL + W, y + H)) continue;
+      const gy = y + H / 2 + (g.exit - 0.5) * 18;
+      ctx.beginPath();
+      ctx.moveTo(x + W, y + H / 2);
+      ctx.quadraticCurveTo(x + W + 30, gy, x + W + 52, gy);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.setLineDash([]);
+      ctx.arc(x + W + 58, gy, 4, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([3, 5]);
+    }
+
     // Exits being written: an animated dashed stub.
     ctx.lineWidth = 2;
     ctx.strokeStyle = GOLD;
@@ -567,12 +654,15 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
       const { x, y } = g.from;
       if (!inView(x, y, x + COL + W, y + H)) continue;
       const gy = y + H / 2 + (g.exit - 0.5) * 18;
+      // Lined up, not started: still and dimmer.
+      ctx.lineDashOffset = g.now ? -now / 40 : 0;
+      ctx.globalAlpha = g.now ? 1 : 0.5;
       ctx.beginPath();
       ctx.moveTo(x + W, y + H / 2);
       ctx.quadraticCurveTo(x + W + 30, gy, x + W + 52, gy);
       ctx.stroke();
       ctx.beginPath();
-      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(now / 300);
+      ctx.globalAlpha = g.now ? 0.5 + 0.5 * Math.sin(now / 300) : 0.4;
       ctx.arc(x + W + 58, gy, 5, 0, Math.PI * 2);
       ctx.fillStyle = GOLD;
       ctx.fill();
@@ -586,7 +676,7 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
   let raf = 0;
   const frame = (t: number) => {
     if (closed) return;
-    if (dirty || (L?.ghosts.length ?? 0) > 0) {
+    if (dirty || (L?.ghosts.length ?? 0) > 0 || L?.nodes.some((l) => l.n.making?.length)) {
       dirty = false;
       draw(t);
     }
@@ -773,6 +863,10 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
         legend("pending", "written ahead"),
         legend("rejoin", "rejoins"),
         legend("gen", "being written"),
+        legend("gen lined", "lined up"),
+        legend("making", "picture / voice being made"),
+        legend("video", "has a video"),
+        legend("unwritten", "not written yet"),
       ),
       h("button", { onClick: fit, title: "Show the whole story" }, "Fit"),
       h(

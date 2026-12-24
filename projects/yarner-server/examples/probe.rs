@@ -69,6 +69,9 @@ async fn main() {
             download: false,
             keep: false,
             vault_dir: None,
+            text_ram: "6G".into(),
+            session_ram: "4G".into(),
+            keep_text: false,
         })
         .await
         .expect("managed thinfer-serve");
@@ -107,6 +110,36 @@ async fn main() {
         let JobOutput::Text(t) = out else { panic!() };
         std::fs::write(out_dir.join("schema_tools_reply.txt"), &t.content).unwrap();
         println!("{secs:.1}s gen {} tok", t.generated_tokens);
+        return;
+    }
+    // `ask <file.json>...`: each file is one text turn ({"system", "user", "schema"?,
+    // "think"?, "max_tokens"?}); its reply goes to `<out-dir>/<name>.txt`.
+    if args.get(4).is_some_and(|a| a == "ask") {
+        for f in &args[5..] {
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(f).expect("turn")).expect("json");
+            let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            let (out, secs) = run(
+                &b,
+                Job::Text(TextRequest {
+                    model: "gemma-4-26b-a4b".into(),
+                    messages: vec![
+                        Message::new("system", s("system")),
+                        Message::new("user", s("user")),
+                    ],
+                    schema: v.get("schema").filter(|x| !x.is_null()).cloned(),
+                    max_tokens: Some(v["max_tokens"].as_u64().unwrap_or(2000) as u32),
+                    temperature: Some(0.9),
+                    think: v["think"].as_bool().unwrap_or(false),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let JobOutput::Text(t) = out else { panic!() };
+            let name = std::path::Path::new(f).with_extension("txt");
+            std::fs::write(out_dir.join(name.file_name().expect("name")), &t.content).unwrap();
+            println!("{f}: {secs:.0}s, {} tok", t.generated_tokens);
+        }
         return;
     }
     if args.get(4).is_some_and(|a| a == "ab") {
@@ -191,7 +224,7 @@ async fn main() {
             }),
         )
         .await;
-        let JobOutput::Media { bytes, mime } = out else {
+        let JobOutput::Media { bytes, mime, .. } = out else {
             panic!("image job returned text")
         };
         let path = out_dir.join(format!("round{round}.png"));

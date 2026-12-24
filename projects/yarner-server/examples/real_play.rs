@@ -38,6 +38,9 @@ async fn main() {
             download: false,
             keep: false,
             vault_dir: None,
+            text_ram: "6G".into(),
+            session_ram: "4G".into(),
+            keep_text: false,
         })
         .await
         .expect("managed thinfer-serve");
@@ -127,15 +130,21 @@ async fn main() {
     e.set_settings(
         if args.get(7).is_some_and(|a| a == "portrait") {
             Settings {
-                video: false,
                 width: 480,
                 height: 832,
                 orientation: yarner_engine::model::Orientation::Portrait,
+                story: yarner_engine::model::StorySettings {
+                    video: false,
+                    ..Default::default()
+                },
                 ..Settings::default()
             }
         } else {
             Settings {
-                video: false,
+                story: yarner_engine::model::StorySettings {
+                    video: false,
+                    ..Default::default()
+                },
                 ..Settings::default()
             }
         },
@@ -170,7 +179,7 @@ async fn main() {
                 let _ = writeln!(doc, "  {}: {}", l.speaker.as_deref().unwrap_or("-"), l.text);
             }
             match &b.next {
-                yarner_engine::model::Next::Choices { choices } => {
+                yarner_engine::model::Next::Choices { choices, .. } => {
                     for (j, c) in choices.iter().enumerate() {
                         let mark = if h.exit == Some(j) { ">" } else { " " };
                         let _ = writeln!(doc, "  {mark} [{}] {}", j, c.label);

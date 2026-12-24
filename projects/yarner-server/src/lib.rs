@@ -2,5 +2,7 @@
 //! uses.
 
 pub mod app;
+pub mod film;
 pub mod managed;
+pub mod split;
 pub mod thinfer;

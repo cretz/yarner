@@ -6,6 +6,7 @@
 //! - [`context`]: what the LLM sees for one generation.
 //! - [`backend`]: the generator interface (thinfer-serve or a mock).
 //! - [`engine`]: scheduling, generation, playthroughs, edits.
+//! - [`movie`]: movie mode (one video clip after another, no choices).
 //! - [`plays`], [`view`]: game state and client views.
 
 pub mod backend;
@@ -14,7 +15,9 @@ pub mod contract;
 #[cfg(feature = "runtime")]
 pub mod engine;
 pub mod model;
+pub mod movie;
 pub mod plays;
+pub mod radio;
 pub mod shot;
 pub mod view;
 

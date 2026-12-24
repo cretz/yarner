@@ -28,6 +28,12 @@ stops that one. Add `--thinfer-keep` to leave the private thinfer-serve running 
 yarner exits and take it over on the next start (when started the same way), so
 restarting yarner doesn't reload models; it holds the GPU until ended.
 
+How much RAM the private thinfer-serve may hold: `--thinfer-text-ram` (the text model,
+default `6G`; `16G` writes about twice as fast) and `--thinfer-session-ram` (stories'
+places in the text, default `4G`; more rereads less when a story is filled out wide).
+`--thinfer-keep-text` holds the text model's share through pictures and videos too, so the
+text after one starts sooner.
+
 LoRA adapters come from thinfer's encrypted adapter vault: add them in thinfer, and give
 `--thinfer-vault-dir <folder>` to have yarner's private thinfer-serve use the same vault
 (thinfer logs its folder at startup: `adapter vault vault_dir=...`). Open the vault with

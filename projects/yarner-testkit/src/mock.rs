@@ -2,9 +2,9 @@
 //! storyteller that follows the contract, and placeholder pictures.
 //!
 //! The storyteller reads the same messages a real model gets, so it exercises the context
-//! (rejoin targets, pictures, choices, tools) and the engine's handling of its replies.
+//! (scenes, pictures, choices, tools) and the engine's handling of its replies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,6 +69,8 @@ pub struct Stats {
     pub cancelled: u32,
     /// Of those, picture and video jobs.
     pub cancelled_media: u32,
+    /// Jobs marked never to be paused (a movie's clips).
+    pub steady: u32,
     pub tool_calls: u32,
     /// Shot-step turns answered (`yarner_engine::shot`).
     pub shots: u32,
@@ -83,6 +85,8 @@ pub struct Stats {
     pub text_jobs: u32,
     /// Pictures/videos paused for a preempting job (and resumed later).
     pub paused: u32,
+    /// Each job's kind as it finished, in order (whatever the wall clock did meanwhile).
+    pub finished: Vec<JobKind>,
     /// Jobs submitted to cut in (`preempt`).
     pub preempts: u32,
     /// The least urgent job that was sent to cut in.
@@ -96,6 +100,8 @@ pub struct Stats {
     pub video_seconds: Vec<f32>,
     /// Prompts of picture and video jobs, as sent.
     pub media_prompts: Vec<String>,
+    /// Each shot turn as sent (the step that writes a picture out in full).
+    pub shot_turns: Vec<String>,
     /// The adapters each picture and video job asked for (ids), as sent.
     pub media_loras: Vec<Vec<String>>,
     /// Per text job, in order: the characters of the whole conversation the model sees
@@ -105,9 +111,35 @@ pub struct Stats {
     pub audio: Vec<AudioJob>,
     /// Reference audio clips each video job was given.
     pub video_ref_audios: Vec<usize>,
+    /// Video jobs that started from another video's last frame (a movie's take going on).
+    pub videos_continued: usize,
+    /// Of those, the ones given the kept last frame itself (not the video to take it from).
+    pub videos_from_frame: usize,
+    /// A movie's clip turns, as sent (the latest user turn).
+    pub clip_turns: Vec<String>,
+    /// Turns that wrote a story's bigger story (before a scene opens).
+    pub arc_turns: usize,
+    /// A movie's script turns.
+    pub script_turns: usize,
+    /// A movie's plan turns, as sent (the latest user turn).
+    pub plan_turns: Vec<String>,
+    /// Music jobs, in order.
+    pub songs: Vec<MusicJob>,
+    /// The DJ's turns (its user message), in order.
+    pub dj_turns: Vec<String>,
 }
 
 /// An audio job as the mock saw it.
+#[derive(Clone, Debug)]
+pub struct MusicJob {
+    pub model: String,
+    pub description: String,
+    pub lyrics: String,
+    pub seconds: Option<f32>,
+    /// A reference recording went with it.
+    pub reference: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct AudioJob {
     pub model: String,
@@ -156,6 +188,11 @@ struct Q {
     pause_running: bool,
     /// Pictures and video can't pause (like a backend without that).
     no_pause: bool,
+    /// Jobs never paused (a movie's clips).
+    steady: HashSet<JobId>,
+    /// How long sending a clip that carries a take on takes (its last frame is decoded
+    /// first, as the real backend does).
+    take_submit: Duration,
     seq: u64,
     stats: Stats,
     /// Session nodes: the whole conversation up to and including that reply.
@@ -244,6 +281,12 @@ impl MockThinfer {
         self.q.lock().unwrap().fail_every = n;
     }
 
+    /// Sending a clip that carries a take on takes `d` (the real backend decodes the clip
+    /// before's last frame first: ~4 s for a 12 s clip).
+    pub fn take_submit(&self, d: Duration) {
+        self.q.lock().unwrap().take_submit = d;
+    }
+
     /// Pictures and video can't pause (a waiting reader's text queues behind them).
     pub fn no_pause(&self) {
         self.q.lock().unwrap().no_pause = true;
@@ -293,6 +336,11 @@ impl MockThinfer {
 
 async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every: u64) {
     let mut text_n = 0u64;
+    // A request (by its whole conversation) is failed on purpose at most once: asked again
+    // (a retry), it's answered. Failing by count alone could land on the same request's
+    // every try (a run of retries backing off past a test's patience).
+    let mut failed_once: std::collections::HashSet<(u8, u64)> = Default::default();
+    let mut text_key = 0u64;
     loop {
         let next = {
             let mut q = q.lock().unwrap();
@@ -321,7 +369,7 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
             JobKind::Text => timing.text,
             JobKind::Image => timing.image,
             JobKind::Video => timing.video,
-            JobKind::Audio => timing.audio,
+            JobKind::Audio | JobKind::Music => timing.audio,
         });
         let t0 = Instant::now();
         {
@@ -353,6 +401,16 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                     q.pause_running = false;
                     q.stats.paused += 1;
                     q.stats.busy += t0.elapsed();
+                    // Cancelled just as it paused: gone (left set, the flag would stop
+                    // whatever runs next instead).
+                    if std::mem::take(&mut q.cancel_running) {
+                        q.stats.cancelled += 1;
+                        if matches!(kind, JobKind::Image | JobKind::Video) {
+                            q.stats.cancelled_media += 1;
+                        }
+                        let _ = j.tx.send(Err(BackendError::Cancelled));
+                        continue;
+                    }
                     q.queued.push(Queued {
                         remaining: Some(left),
                         preempt: false,
@@ -412,7 +470,11 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                     let seen = req.messages.iter().map(|m| m.content.len()).sum();
                     q.lock().unwrap().stats.context_chars.push(seen);
                 }
-                if garbage_every > 0 && text_n.is_multiple_of(garbage_every) {
+                text_key = hash(&req.messages.iter().map(|m| &m.content).collect::<Vec<_>>());
+                if garbage_every > 0
+                    && text_n.is_multiple_of(garbage_every)
+                    && failed_once.insert((0, text_key))
+                {
                     Ok(JobOutput::Text(TextResponse {
                         content: "I think the story should continue with".into(),
                         ..Default::default()
@@ -432,9 +494,73 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                     let shot_turn = req.messages.iter().rev().take(3).any(|m| {
                         m.role == "user" && m.content.contains(yarner_engine::shot::HEADING)
                     });
-                    let mut r = if shot_turn {
+                    let clip_turn = req
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s["properties"].get("shots").is_some());
+                    let plan_turn = req
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s["properties"].get("scenes").is_some());
+                    let dj_turn = req
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s["properties"].get("lyrics").is_some());
+                    let script_turn = req.schema.is_none()
+                        && req.messages.first().is_some_and(|m| {
+                            m.content.starts_with(yarner_engine::movie::SCRIPT_PROMPT)
+                        });
+                    let arc_turn = req
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s["properties"].get("arc").is_some());
+                    let mut r = if arc_turn {
+                        let mut q = q.lock().unwrap();
+                        q.stats.arc_turns += 1;
+                        let n = q.stats.arc_turns;
+                        TextResponse {
+                            content: json!({"arc": format!("Bigger story {n}: the oil was sold.")})
+                                .to_string(),
+                            ..Default::default()
+                        }
+                    } else if script_turn {
+                        let mut q = q.lock().unwrap();
+                        q.stats.script_turns += 1;
+                        TextResponse {
+                            content: SCRIPT.into(),
+                            ..Default::default()
+                        }
+                    } else if dj_turn {
+                        let mut q = q.lock().unwrap();
+                        let user = req
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "user")
+                            .map(|m| m.content.clone())
+                            .unwrap_or_default();
+                        q.stats.dj_turns.push(user);
+                        dj_writer(q.stats.dj_turns.len())
+                    } else if plan_turn {
+                        let mut q = q.lock().unwrap();
+                        if let Some(t) = req.messages.iter().rev().find(|m| m.role == "user") {
+                            q.stats.plan_turns.push(t.content.clone());
+                        }
+                        plan_writer(&req, end_at)
+                    } else if clip_turn {
+                        let mut q = q.lock().unwrap();
+                        if let Some(t) = req.messages.iter().rev().find(|m| m.role == "user") {
+                            q.stats.clip_turns.push(t.content.clone());
+                        }
+                        movie_writer(&req)
+                    } else if shot_turn {
                         let mut q = q.lock().unwrap();
                         q.stats.shots += 1;
+                        if let Some(t) = req.messages.iter().rev().find(|m| {
+                            m.role == "user" && m.content.contains(yarner_engine::shot::HEADING)
+                        }) {
+                            q.stats.shot_turns.push(t.content.clone());
+                        }
                         let thin = q.thin_shots > 0;
                         if thin {
                             q.thin_shots -= 1;
@@ -449,19 +575,19 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                         let n = req
                             .messages
                             .iter()
-                            .filter(|m| m.role == "assistant")
+                            .filter(|m| m.role == "assistant" && !is_arc(&m.content))
                             .count() as u64;
                         // Only where the schema lets the story end.
                         let may_end = req
                             .schema
                             .as_ref()
-                            .is_none_or(|s| s.to_string().contains("\"const\":\"end\""));
+                            .is_none_or(|s| s.to_string().contains("\"properties\":{\"end\""));
                         if n + 1 >= end_at
                             && !shot_turn
                             && may_end
                             && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&r.content)
                         {
-                            v["next"] = serde_json::json!("end");
+                            v["next"] = serde_json::json!({"end": true});
                             r.content = v.to_string();
                         }
                     }
@@ -499,6 +625,13 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                     .push(req.loras.iter().map(|l| l.id.clone()).collect());
                 Ok(picture(&req.prompt, req.width, req.height, req.refs.len()))
             }
+            // thinfer's rule: voices only alongside a reference picture (a pinned first
+            // frame doesn't count).
+            Job::Video(req) if !req.ref_audios.is_empty() && req.refs.is_empty() => {
+                Err(BackendError::Failed(
+                    "reference audio needs at least one reference image alongside it".into(),
+                ))
+            }
             Job::Video(req) => {
                 {
                     let mut q = q.lock().unwrap();
@@ -509,11 +642,27 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                     q.stats.videos += 1;
                     q.stats.video_seconds.push(req.seconds);
                     q.stats.video_ref_audios.push(req.ref_audios.len());
+                    if req.from_video.is_some() || req.from_frame.is_some() {
+                        q.stats.videos_continued += 1;
+                    }
+                    if req.from_frame.is_some() {
+                        q.stats.videos_from_frame += 1;
+                    }
                     if !req.refs.is_empty() {
                         q.stats.videos_with_refs += 1;
                     }
                 }
-                Ok(picture(&req.prompt, req.width, req.height, req.refs.len()))
+                // A real (tiny) video: 8 frames a second, a shade from its prompt.
+                let shade = (hash(&(&req.prompt, req.refs.len())) % 200) as u8 + 30;
+                let frames = (req.seconds.max(0.5) * 8.0) as usize;
+                Ok(JobOutput::Media {
+                    bytes: crate::video::mp4(frames, 64, 36, 8, shade),
+                    mime: "video/mp4".into(),
+                    // Its last frame, when asked for: a picture of its shade.
+                    last_frame: req
+                        .last_frame
+                        .then(|| png::placeholder(8, 8, u64::from(shade))),
+                })
             }
             Job::Audio(req) => {
                 let secs = req.seconds.unwrap_or(1.0);
@@ -530,6 +679,21 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                 Ok(JobOutput::Media {
                     bytes: wav(secs.min(2.0)),
                     mime: "audio/wav".into(),
+                    last_frame: None,
+                })
+            }
+            Job::Music(req) => {
+                q.lock().unwrap().stats.songs.push(MusicJob {
+                    model: req.model.clone(),
+                    description: req.description.clone(),
+                    lyrics: req.lyrics.clone(),
+                    seconds: req.seconds,
+                    reference: req.reference.is_some(),
+                });
+                Ok(JobOutput::Media {
+                    bytes: wav(1.0),
+                    mime: "audio/wav".into(),
+                    last_frame: None,
                 })
             }
         };
@@ -560,6 +724,7 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
             } else if kind == JobKind::Text
                 && q.fail_every > 0
                 && text_n.is_multiple_of(q.fail_every)
+                && failed_once.insert((1, text_key))
             {
                 Err(BackendError::Failed("mock: crashed mid-generation".into()))
             } else if kind != JobKind::Text && q.fail_media > 0 {
@@ -574,6 +739,7 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
             q.running = None;
             q.cancel_running = false;
             *q.stats.jobs.entry(kind).or_default() += 1;
+            q.stats.finished.push(kind);
             q.stats.busy += t0.elapsed();
         }
         let _ = j.tx.send(out);
@@ -614,6 +780,7 @@ fn picture(prompt: &str, w: u32, h: u32, refs: usize) -> JobOutput {
     JobOutput::Media {
         bytes: png::placeholder((w / 8).max(8), (h / 8).max(8), seed),
         mime: "image/png".into(),
+        last_frame: None,
     }
 }
 
@@ -633,6 +800,12 @@ impl Backend for MockThinfer {
         Box::pin(async move {
             if self.q.lock().unwrap().down {
                 return Err(BackendError::Failed("mock: connection refused".into()));
+            }
+            if let Job::Video(v) = &job
+                && (v.from_video.is_some() || v.from_frame.is_some())
+            {
+                let d = self.q.lock().unwrap().take_submit;
+                tokio::time::sleep(d).await;
             }
             let (tx, rx) = oneshot::channel();
             let (stream, text) = if matches!(job, Job::Text(_)) {
@@ -667,7 +840,7 @@ impl Backend for MockThinfer {
                 // Like thinfer: a running picture/video pauses for it.
                 if preempt
                     && !q.no_pause
-                    && matches!(q.running, Some((_, k, _)) if k != JobKind::Text)
+                    && matches!(&q.running, Some((id, k, _)) if *k != JobKind::Text && !q.steady.contains(id))
                 {
                     q.pause_running = true;
                 }
@@ -702,6 +875,12 @@ impl Backend for MockThinfer {
         })
     }
 
+    fn steady(&self, id: &JobId) {
+        let mut q = self.q.lock().unwrap();
+        q.steady.insert(id.clone());
+        q.stats.steady += 1;
+    }
+
     fn cancel(&self, id: &JobId) -> BoxFuture<'_, ()> {
         let id = id.clone();
         Box::pin(async move {
@@ -709,6 +888,11 @@ impl Backend for MockThinfer {
             if let Some(i) = q.queued.iter().position(|j| j.id == id) {
                 let j = q.queued.remove(i);
                 q.stats.cancelled += 1;
+                // Paused with work done: that work is lost, as when it's running.
+                if j.remaining.is_some() && matches!(j.job.kind(), JobKind::Image | JobKind::Video)
+                {
+                    q.stats.cancelled_media += 1;
+                }
                 let _ = j.tx.send(Err(BackendError::Cancelled));
             } else if q.running.as_ref().is_some_and(|r| r.0 == id) {
                 // Stops at its next step, like thinfer.
@@ -841,6 +1025,8 @@ impl Backend for MockThinfer {
                 max_ref_audios: 0,
                 audio_tag: None,
                 makes_audio: false,
+                max_video_secs: None,
+                max_rows: None,
                 audio: None,
             };
             vec![
@@ -961,6 +1147,11 @@ pub fn storyteller(req: &TextRequest) -> TextResponse {
     storyteller_with(req, 15)
 }
 
+/// A reply that wrote the bigger story, not a beat.
+fn is_arc(reply: &str) -> bool {
+    reply.starts_with("{\"arc\"")
+}
+
 /// As [`storyteller`], with one new picture in `video_every` a video.
 pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
     let sys = req
@@ -979,10 +1170,18 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
     let replies = req
         .messages
         .iter()
-        .filter(|m| m.role == "assistant")
+        .filter(|m| m.role == "assistant" && !is_arc(&m.content))
         .count() as u64;
     let used_tool = req.messages.iter().any(|m| m.role == "tool");
-    let seed = hash(&(user, req.messages.len()));
+    // The whole conversation: a short turn in a session repeats across branches.
+    let seed = hash(&(
+        user,
+        req.messages.len(),
+        req.messages
+            .iter()
+            .map(|m| hash(&m.content))
+            .collect::<Vec<_>>(),
+    ));
     let roll =
         |salt: u64, n: u64| (seed.rotate_left(salt as u32 * 7) ^ salt.wrapping_mul(0x9e37)) % n;
 
@@ -1050,10 +1249,6 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
         .collect();
     images.reverse();
     let on_screen = user.lines().any(|l| l.starts_with("On screen now:"));
-    let rejoin: Vec<String> = section(user, "# REJOIN TARGETS")
-        .iter()
-        .filter_map(|l| first_word_id(l, 'b'))
-        .collect();
     let recent = section(user, "# RECENT BEATS");
     let n = recent.len() as u64 + replies;
     let chose = user
@@ -1070,6 +1265,14 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
     let allow_choices = allows("\"choices\"");
     let allow_new = allows("\"image\"");
     let allow_keep = allows("\"const\":\"keep\"");
+    // Choices (or the end) are all that's left: too long without a decision.
+    let must_choose = allow_choices && !allows("\"properties\":{\"continue\"");
+    let can_end_scene = allows("\"end_scene\"");
+    let opens_scene = req.schema.as_ref().is_some_and(|s| {
+        s["required"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|k| k == "scene"))
+    });
 
     // Sometimes look things up first, like a real model might.
     if !used_tool && !req.tools.is_empty() && !names.is_empty() && roll(1, 6) == 0 {
@@ -1126,20 +1329,38 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
         lines.push(l);
     }
 
+    // Told it said the same again: like a model, it writes something new.
+    if user.contains("move the story forward") {
+        lines = vec![
+            json!({"speaker": Value::Null, "text": format!("Then, out of nowhere, news {seed:x} arrives from {place}.")}),
+        ];
+    }
+
     let objs: Vec<&String> = names.iter().take(1 + roll(6, 2) as usize).collect();
+    // What this moment is, as a model describes each shot its own way (prompts from a
+    // few stock words were near copies, and the engine showed the old picture again).
+    let moment = lines
+        .last()
+        .and_then(|l| l["text"].as_str())
+        .unwrap_or("")
+        .to_string();
     let media = if allow_new && (!on_screen || opening || !allow_keep || roll(7, 5) == 0) {
         if !opening && roll(8, video_every) == 0 {
             // Like a model following the contract: name the ref and say how it's used.
             let refs: Vec<String> = images.iter().take(1).cloned().collect();
+            // Each clip its own (a few stock words came out as near copies, shown again).
+            let h = format!("{seed:016x}{:016x}", hash(&seed));
+            let take: Vec<&str> = (0..8).map(|i| &h[i * 4..i * 4 + 4]).collect();
+            let take = format!("take {}", take.join(" "));
             let prompt = if refs.is_empty() {
-                format!("{place}, {act}, cinematic")
+                format!("{place}, {act}, cinematic: {moment}, {take}")
             } else {
-                format!("Starts exactly as <Picture 1>, then {act} at {place}")
+                format!("Starts exactly as <Picture 1>, then {act} at {place}: {moment}, {take}")
             };
             // A short clip, as a storyteller asks for a quick moment.
             json!({"video": {"prompt": prompt, "caption": format!("video at {place}"), "objects": objs, "refs": refs, "seconds": 3}})
         } else {
-            json!({"image": {"prompt": format!("{place}, {act}"), "caption": place.to_string(), "objects": objs, "refs": images.iter().take(1).collect::<Vec<_>>()}})
+            json!({"image": {"prompt": format!("{place}, {act}: {moment}"), "caption": place.to_string(), "objects": objs, "refs": images.iter().take(1).collect::<Vec<_>>()}})
         }
     } else if !pics.is_empty() && (!allow_keep || roll(9, 3) == 0) {
         json!({"reuse": pics[roll(11, pics.len() as u64) as usize]})
@@ -1147,29 +1368,72 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
         json!("keep")
     };
 
-    // Like a model: flow back into an offered line now and then (the engine only offers
-    // them once a branch has had its own beats).
-    let next = if !rejoin.is_empty() && roll(12, 3) == 0 {
-        json!({"rejoin": rejoin[0]})
-    } else if allow_choices && (opening || roll(13, 3) == 0) {
-        json!({"choices": [
-            {"label": format!("Go toward {}", PLACES[roll(14, 5) as usize]), "likely": 0.6},
-            {"label": "Wait and watch", "likely": 0.3},
-            {"label": "Ask about the light", "likely": 0.1},
-        ]})
+    // An earlier choice whose pick may decide what comes, when one is offered.
+    let look_back = req.schema.as_ref().and_then(|s| {
+        let d = s["properties"]["next"]["anyOf"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find_map(|o| o["properties"].get("depends"))?;
+        let on = d["properties"]["on"]["const"].as_str()?.to_string();
+        let picks: Vec<Value> = d["properties"]["so"]["prefixItems"]
+            .as_array()?
+            .iter()
+            .map(
+                |p| json!({"label": p["properties"]["label"]["const"], "now": "someone remembers"}),
+            )
+            .collect();
+        Some((on, picks))
+    });
+    // Like a model: end the scene now and then, once it may.
+    let next = if allows("\"back\"") && !must_choose && roll(21, 2) == 0 {
+        json!({"back": true})
+    } else if let Some((on, picks)) = look_back.filter(|_| !must_choose && roll(22, 2) == 0) {
+        json!({"depends": {"on": on, "so": picks, "then_anyway": format!("The tide turns at {place}.")}})
+    } else if can_end_scene && !must_choose && roll(12, 4) == 0 {
+        // Like a model that judges the ways through a scene alike: on to the first next
+        // scene another way went on to, when it's offered.
+        let goes_on = req.schema.as_ref().and_then(|s| {
+            let s = s.to_string();
+            let at = s.find("\"goes_on\":{\"enum\":[\"")? + "\"goes_on\":{\"enum\":[\"".len();
+            Some(s[at..].split('"').next()?.to_string())
+        });
+        match goes_on {
+            Some(to) => {
+                json!({"end_scene": {"summary": format!("Things happened at {place}."), "goes_on": to}})
+            }
+            None => json!({"end_scene": {"summary": format!("Things happened at {place}.")}}),
+        }
+    } else if allow_choices && (opening || must_choose || roll(13, 3) == 0) {
+        json!({"choices": {"then_anyway": format!("A bell rings at {place}."), "options": [
+            {"label": format!("Go toward {}", PLACES[roll(14, 5) as usize]), "likely": 0.6, "way": "the way is dark"},
+            {"label": "Wait and watch", "likely": 0.3, "way": "someone comes by"},
+            {"label": "Ask about the light", "likely": 0.1, "way": "it goes out"},
+        ]}})
+    } else if allows("\"stay\"") {
+        json!({"stay": "more to see"})
     } else {
-        json!("continue")
+        json!({"continue": true})
     };
 
     let mut beat = json!({
         "lines": lines,
         "media": media,
+        "state": {},
         "next": next,
-        "label": if opening || roll(15, 6) == 0 { json!(place) } else { Value::Null },
-        "summary": if roll(16, 6) == 0 { json!(format!("Things happened at {place}.")) } else { Value::Null },
     });
+    if opens_scene {
+        beat["scene"] = json!({
+            "title": place,
+            "where": place,
+            "who": names.iter().take(2).collect::<Vec<_>>(),
+            "point": format!("someone {act}"),
+            "ends": "when it's done",
+        });
+    }
     if roll(17, 4) == 0 {
-        beat["state"] = json!({"set": {format!("seen {place}"): "yes"}});
+        let who = names.first().cloned().unwrap_or_else(|| "story".into());
+        beat["state"] = json!({ who: {"last seen": place} });
     }
     // A sound now and then (rare, as the guide asks): a background one when a scene
     // starts, else a sound effect.
@@ -1188,6 +1452,235 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
         prompt_tokens: (sys.len() + user.len()) as u32 / 4,
         generated_tokens: 120,
         ..Default::default()
+    }
+}
+
+/// The movie's planner: a valid plan for the schema, `end_at` clips in all when set
+/// (else enough to fill the film), each scene three clips, carrying takes on every other
+/// clip when it may.
+/// The DJ's song: the `n`th, a vocal one mostly, an instrumental now and then.
+pub fn dj_writer(n: usize) -> TextResponse {
+    let instrumental = n.is_multiple_of(3);
+    let content = serde_json::json!({
+        "title": format!("Mock Song {n}"),
+        "description": "A mock song for tests.",
+        "caption": "city pop, 96 BPM, warm electric piano, slap bass, airy vocals, gated drums",
+        "lyrics": if instrumental { String::new() } else { format!("[verse]\nLine {n} of the song\n[chorus]\nMock and roll") },
+        "instrumental": instrumental,
+        "seconds": 60,
+    })
+    .to_string();
+    TextResponse {
+        content,
+        ..Default::default()
+    }
+}
+
+/// The mock's script for any movie.
+pub const SCRIPT: &str = "She wants the lamp lit before the boat comes in, and hides that the oil is gone. It ends with the light on.\n\nThe pier, dusk. She walks to its end with an empty can and shakes it. Nothing. She looks out at the dark water, then at the lamp over the door behind her.\nMIRA: \"we go on\"\nShe climbs the steps.";
+
+pub fn plan_writer(req: &TextRequest, end_at: u64) -> TextResponse {
+    let schema = req.schema.clone().unwrap_or_default();
+    let clip =
+        &schema["properties"]["scenes"]["items"]["properties"]["clips"]["items"]["properties"];
+    // A clip's longest: its own length's, or (paced) a moment's.
+    let max = clip["seconds"]["maximum"]
+        .as_f64()
+        .or_else(|| clip["moments"]["items"]["properties"]["secs"]["maximum"].as_f64())
+        .unwrap_or(10.0);
+    let can_continue = clip["join"]["enum"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == "continue"));
+    let sys = req
+        .messages
+        .iter()
+        .find(|m| m.role == "system")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let user = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    // "Its clips add up to between X and Y seconds."
+    let range: Vec<f64> = user
+        .split("add up to between ")
+        .nth(1)
+        .map(|t| {
+            t.split(" seconds")
+                .next()
+                .unwrap_or("")
+                .split(" and ")
+                .filter_map(|x| x.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let (lo, hi) = (
+        *range.first().unwrap_or(&30.0),
+        *range.get(1).unwrap_or(&60.0),
+    );
+    // Planning the rest: "from clip K".
+    let from: u64 = user
+        .split("from clip ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next()?.parse().ok())
+        .unwrap_or(1);
+    let mid = (lo + hi) / 2.0;
+    let n = if end_at > 0 {
+        end_at.saturating_sub(from - 1).max(1)
+    } else {
+        (mid / (max * 0.8)).ceil().max(1.0) as u64
+    };
+    let secs = (mid / n as f64).clamp(2.0, max);
+    let one_take = sys.contains("one unbroken chain");
+    let first_cont = user.contains("may continue the last clip");
+    // The setup's names: "- Name: ..." under the cast heading.
+    let names: Vec<String> = sys
+        .split("## Cast and places")
+        .nth(1)
+        .map(|t| {
+            t.lines()
+                .skip(1)
+                .take_while(|l| l.starts_with("- "))
+                .filter_map(|l| l[2..].split(':').next().map(|n| n.trim().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let who = names.first().cloned().unwrap_or_else(|| "Ada".into());
+    let mut scenes = vec![];
+    let mut clips = vec![];
+    for i in 0..n {
+        let cont = can_continue
+            && (if i == 0 {
+                first_cont
+            } else {
+                one_take || i % 2 == 1
+            });
+        // The script's line by its number, said once; without a script, its own.
+        let numbered = clip["moments"]["items"]["properties"]["line"]
+            .get("enum")
+            .is_some();
+        let line = if numbered {
+            json!(u32::from(i == 0))
+        } else {
+            json!({"who": who.clone(), "words": "we go on"})
+        };
+        clips.push(json!({
+            "seconds": secs,
+            "join": if cont { "continue" } else { "cut" },
+            "in_view": [who.clone()],
+            "moments": [
+                {"secs": secs * 0.6, "do": format!("{who} {} at {} (planned clip {}).", ACTS[(i as usize) % ACTS.len()], PLACES[(i as usize) % PLACES.len()], from + i)},
+                {"secs": secs * 0.4, "do": "", "line": line},
+            ],
+        }));
+        if clips.len() == 3 || i + 1 == n {
+            scenes.push(json!({
+                "title": format!("Scene {}", scenes.len() + 1 + (from as usize - 1) / 3),
+                "place": "a wet stone pier at dusk, lamps on",
+                "blocking": format!("{who} stands at the pier's end, facing the sea"),
+                "music": "none",
+                "changes": [],
+                "clips": std::mem::take(&mut clips),
+            }));
+        }
+    }
+    let mut cast: Vec<Value> = names
+        .iter()
+        .map(|n| json!({"name": n, "look": "a grey coat, wet", "voice": "a low, even voice"}))
+        .collect();
+    if cast.is_empty() {
+        cast.push(json!({"name": who, "look": "a grey coat, wet", "voice": "a low, even voice"}));
+    }
+    let v = json!({
+        "story": "Arc: a journey to the light, and home again.",
+        "style": "Moody watercolor, soft light.",
+        "cast": cast,
+        "scenes": scenes,
+    });
+    TextResponse {
+        content: v.to_string(),
+        ..TextResponse::default()
+    }
+}
+
+/// The movie's clip writer: a valid clip for the schema, written out at length, its words
+/// its own each time.
+pub fn movie_writer(req: &TextRequest) -> TextResponse {
+    let schema = req.schema.clone().unwrap_or_default();
+    let shot = &schema["properties"]["shots"]["items"]["properties"];
+    let user = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    // "# CLIP N of".
+    let n: u64 = user
+        .split("# CLIP ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next()?.parse().ok())
+        .unwrap_or(1);
+    let seed = hash(&(
+        user,
+        req.messages
+            .iter()
+            .map(|m| hash(&m.content))
+            .collect::<Vec<_>>(),
+    ));
+    let names: Vec<String> = shot["in_view"]["items"]["enum"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let seconds = shot["at"]["maximum"].as_f64().unwrap_or(5.0);
+    let most = schema["properties"]["shots"]["maxItems"]
+        .as_u64()
+        .unwrap_or(1);
+    let who = names
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "a stranger".into());
+    let place = PLACES[(seed % PLACES.len() as u64) as usize];
+    let act = ACTS[((seed >> 8) % ACTS.len() as u64) as usize];
+    let tag = format!("{:x}", seed);
+    // Enough words to paint it (the clip's rule: a dozen a second), its own each time.
+    let filler = |k: usize| -> String {
+        (0..(seconds as usize * 8).max(12))
+            .map(|i| format!("w{k}x{i}{tag}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let shots_n = if most >= 2 && seconds >= 4.0 { 2 } else { 1 };
+    let shots: Vec<Value> = (0..shots_n)
+        .map(|k| {
+            json!({
+                "at": if k == 0 { 0.0 } else { (seconds / 2.0).floor() },
+                "in_view": names.iter().take(1).collect::<Vec<_>>(),
+                "opens": format!("Wide shot, slow push in. {who} at {place}. {}", filler(k)),
+                "steps": [
+                    {"do": format!("{who} {act}. Rain hiss, distant bell. Shot {n} take {tag}. {}", filler(k + 10))},
+                    {"do": format!("{who} turns to the sea."), "line": {"who": who.clone(), "how": "quietly", "words": "we go on"}},
+                ],
+            })
+        })
+        .collect();
+    let v = json!({
+        "shots": shots,
+        "sound": "Rain on stone, a distant bell.",
+        "ends": format!("{who} at {place}, facing the sea."),
+        // Its own each time.
+        "what": format!("{who} {act} ({n})"),
+    });
+    TextResponse {
+        content: v.to_string(),
+        ..TextResponse::default()
     }
 }
 
@@ -1270,6 +1763,12 @@ pub fn shot_writer(
             "place": format!("{idea}, at dusk under a heavy sky, cold blue light from the west"),
             "details": format!("In the moment: {idea}."),
             "mood": "Lonely and tense; slate blues and bone white.",
+            // What it made up for the moment goes on the sheet, as a writer's would.
+            "state": shows
+                .iter()
+                .filter(|n| !partly.contains(n))
+                .map(|n| (n.to_string(), json!({"wearing": format!("{}, in a salt-stained coat", desc(n))})))
+                .collect::<serde_json::Map<String, Value>>(),
         })
     };
     if video {

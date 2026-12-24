@@ -39,6 +39,12 @@ pub struct ThinferBackend {
     token: Option<String>,
     /// The adapter vault's password (memory only).
     vault: Mutex<Option<zeroize::Zeroizing<String>>>,
+    /// Jobs never paused for one that cuts in (a movie's clips).
+    steady: Arc<Mutex<std::collections::HashSet<JobId>>>,
+    /// The model list and each model's adapters as last fetched (memory only): what's
+    /// shown while thinfer-serve is away (the GPU paused gives it back).
+    seen_models: Mutex<Vec<yarner_engine::backend::ModelCaps>>,
+    seen_adapters: Mutex<HashMap<String, Vec<Adapter>>>,
 }
 
 pub struct Options {
@@ -73,6 +79,9 @@ impl ThinferBackend {
             sessions: Mutex::new(HashMap::new()),
             progress: Arc::new(Mutex::new(HashMap::new())),
             started: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            steady: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            seen_models: Mutex::new(vec![]),
+            seen_adapters: Mutex::new(HashMap::new()),
             loading: Arc::new(Mutex::new(std::collections::HashSet::new())),
             line: Arc::new(Mutex::new(HashMap::new())),
             multiples: Mutex::new(HashMap::new()),
@@ -230,14 +239,29 @@ fn spec(
         }
         Job::Video(v) => {
             let omni = v.model == "fasth3-omni";
+            // A movie's take carrying on: the clip before's last frame, kept losslessly
+            // (or taken from its video, for a clip made before frames were kept), pinned
+            // as this one's first frame. A reference model takes it beside its references
+            // (it is `<Picture 1>`, the references `<Picture 2>` on: the prompt names them
+            // so).
+            let frame = match (&v.from_frame, &v.from_video) {
+                (Some(f), _) => Some(f.clone()),
+                (None, Some(before)) => Some(
+                    crate::film::last_frame_png(before)
+                        .map_err(|e| BackendError::Failed(format!("the clip before: {e}")))?,
+                ),
+                (None, None) => None,
+            };
+            // Nine pictures at most, the pinned frame counted.
+            let room = if frame.is_some() { 8 } else { 9 };
             let refs: Vec<String> = if omni {
-                v.refs.iter().take(9).map(|r| B64.encode(r)).collect()
+                v.refs.iter().map(|r| B64.encode(r)).take(room).collect()
             } else {
                 vec![]
             };
             // FastH3-Omni reads its references by name: the LLM's prompt names them
             // itself (and says how to use them); if it didn't, name them so they count.
-            let prompt = if refs.is_empty() || v.prompt.contains("<Picture ") {
+            let prompt = if refs.is_empty() || frame.is_some() || v.prompt.contains("<Picture ") {
                 v.prompt
             } else {
                 let names: Vec<String> =
@@ -252,11 +276,20 @@ fn spec(
             s.durations = Some(vec![v.seconds]);
             s.seed = v.seed;
             s.audio = Some(v.audio);
-            // Voices to speak in: only alongside reference pictures (thinfer's rule).
+            // Voices to speak in: only alongside reference pictures (thinfer's rule: a
+            // pinned first frame doesn't count).
             if omni && !refs.is_empty() && !v.ref_audios.is_empty() {
                 s.ref_audios = Some(v.ref_audios.iter().take(3).map(|a| B64.encode(a)).collect());
             }
             s.ref_images = (!refs.is_empty()).then_some(refs);
+            if let Some(f) = &frame {
+                s.input_image = Some(B64.encode(f));
+            }
+            // Its last frame back, lossless, for the clip carrying on from it (the
+            // MiniMax-H3 family hands it back).
+            if v.last_frame && h3_family(&v.model) {
+                s.last_frame = Some(true);
+            }
             s.lora = lora_specs(&v.loras);
             (JobSpec::Video(s), JobKind::Video)
         }
@@ -275,6 +308,20 @@ fn spec(
             };
             (JobSpec::Audio(s), JobKind::Audio)
         }
+        Job::Music(m) => {
+            let s = thinfer_client::wire::MusicSpec {
+                model: Some(model(&m.model)?),
+                description: m.description,
+                lyrics: m.lyrics,
+                // A tenth of a WAV's size, and every browser plays it.
+                format: Some(thinfer_client::model::SongFormat::M4a),
+                seconds: m.seconds,
+                seed: m.seed,
+                reference_audio: m.reference.map(|r| B64.encode(r)),
+                ..Default::default()
+            };
+            (JobSpec::Music(s), JobKind::Music)
+        }
     })
 }
 
@@ -286,18 +333,23 @@ fn caps(m: thinfer_client::wire::ModelInfo) -> yarner_engine::backend::ModelCaps
         ModelKind::Image => Some(JobKind::Image),
         ModelKind::Video => Some(JobKind::Video),
         ModelKind::Audio => Some(JobKind::Audio),
+        ModelKind::Music => Some(JobKind::Music),
         _ => None,
     };
     // References: images the output draws on. An edit model's one input counts too
     // ("this character, now on the bridge" is what edit models do well); a face to swap
     // in doesn't.
-    let refs = m.inputs.iter().find(|i| {
-        i.media == Media::Image
-            && matches!(
-                i.used_as,
-                InputUse::Condition | InputUse::Reference | InputUse::FirstFrame | InputUse::Edit
-            )
-    });
+    // A model taking both references and a first frame (fasth3-omni with a pinned frame)
+    // lists both: the references are what count (2026-12-08: the first frame's max of 1
+    // was taken, and clips went without their cast's pictures).
+    let image_input = |uses: &[InputUse]| {
+        m.inputs
+            .iter()
+            .filter(|i| i.media == Media::Image && uses.contains(&i.used_as))
+            .max_by_key(|i| i.max)
+    };
+    let refs = image_input(&[InputUse::Reference, InputUse::Condition, InputUse::Edit])
+        .or_else(|| image_input(&[InputUse::FirstFrame]));
     // Reference audio a video draws on (voices to speak in).
     let audio_refs = m
         .inputs
@@ -314,6 +366,12 @@ fn caps(m: thinfer_client::wire::ModelInfo) -> yarner_engine::backend::ModelCaps
         max_ref_audios: audio_refs.map_or(0, |r| r.max),
         audio_tag: audio_refs.and_then(|r| r.prompt_tag.clone()),
         makes_audio: m.outputs.contains(&Media::Audio),
+        // The most frames at its default size, over its frame rate.
+        max_video_secs: m
+            .video
+            .as_ref()
+            .and_then(|v| Some(v.max_frames? as f32 / v.fps.max(1) as f32)),
+        max_rows: m.video.as_ref().and_then(|v| v.max_rows),
         audio,
         id: m.id,
         kind,
@@ -350,6 +408,29 @@ fn fraction(s: &thinfer_client::progress::Stage) -> Option<f32> {
         #[allow(unreachable_patterns)]
         _ => return None,
     })
+}
+
+/// A clip's packed rows by thinfer's own count (kept in step with its engine).
+fn thinfer_rows(clip: &yarner_engine::backend::ClipSize) -> usize {
+    let pictures: Vec<(usize, usize)> = clip
+        .pictures
+        .iter()
+        .map(|&(w, h)| (w as usize, h as usize))
+        .collect();
+    thinfer_client::h3::packed_rows(&thinfer_client::h3::Clip {
+        width: clip.width as usize,
+        height: clip.height as usize,
+        frames: clip.frames as usize,
+        pictures: &pictures,
+        audio_seconds: &clip.audio_seconds,
+        prompt_tokens: clip.prompt_tokens,
+    })
+}
+
+/// A MiniMax-H3 family video model (fasth3-*, minimax-h3*, hyperflow-*): it hands back
+/// a clip's last frame and packs a clip into a row budget.
+fn h3_family(model: &str) -> bool {
+    model.starts_with("fasth3") || model.starts_with("minimax") || model.starts_with("hyperflow")
 }
 
 /// Round a size down to a multiple the model takes (a sane minimum kept).
@@ -439,6 +520,16 @@ impl Backend for ThinferBackend {
                     None => lora.clear(),
                 }
             }
+            // Nothing cuts in over a movie's clip being made (any story's).
+            let preempt = preempt && {
+                let started = self.started.lock().expect("started");
+                !self
+                    .steady
+                    .lock()
+                    .expect("steady")
+                    .iter()
+                    .any(|j| started.contains(j))
+            };
             let opts = SubmitOptions {
                 priority,
                 preempt: preempt.then_some(thinfer_client::wire::PauseMode::StepEnd),
@@ -459,6 +550,7 @@ impl Backend for ThinferBackend {
             let progress = self.progress.clone();
             let started = self.started.clone();
             let loading = self.loading.clone();
+            let steady = self.steady.clone();
             let line = self.line.clone();
             let pid = id.clone();
             let (stream, text) = if kind == JobKind::Text {
@@ -504,6 +596,7 @@ impl Backend for ThinferBackend {
                     .await;
                 progress.lock().expect("progress").remove(&pid);
                 started.lock().expect("started").remove(&pid);
+                steady.lock().expect("steady").remove(&pid);
                 loading.lock().expect("loading").remove(&pid);
                 line.lock().expect("line").remove(&pid);
                 match finished {
@@ -549,15 +642,25 @@ impl Backend for ThinferBackend {
                             JobKind::Image => Ok(JobOutput::Media {
                                 bytes: artifact.to_vec(),
                                 mime: "image/png".into(),
+                                last_frame: None,
                             }),
                             JobKind::Video => Ok(JobOutput::Media {
                                 bytes: artifact.to_vec(),
                                 mime: "video/mp4".into(),
+                                // Its last frame, lossless (asked for with `lastFrame`).
+                                last_frame: f.last_frame.as_ref().map(|b| b.to_vec()),
                             }),
                             // A mono 16-bit WAV.
                             JobKind::Audio => Ok(JobOutput::Media {
                                 bytes: artifact.to_vec(),
                                 mime: "audio/wav".into(),
+                                last_frame: None,
+                            }),
+                            // A song, as asked for: AAC in an M4A.
+                            JobKind::Music => Ok(JobOutput::Media {
+                                bytes: artifact.to_vec(),
+                                mime: "audio/mp4".into(),
+                                last_frame: None,
                             }),
                         }
                     }
@@ -577,7 +680,12 @@ impl Backend for ThinferBackend {
         })
     }
 
+    fn steady(&self, id: &JobId) {
+        self.steady.lock().expect("steady").insert(id.clone());
+    }
+
     fn cancel(&self, id: &JobId) -> BoxFuture<'_, ()> {
+        self.steady.lock().expect("steady").remove(id);
         let j = self.jobs.lock().expect("jobs").remove(id);
         Box::pin(async move {
             if let Some(j) = j {
@@ -627,12 +735,20 @@ impl Backend for ThinferBackend {
         })
     }
 
+    fn packed_rows(&self, clip: &yarner_engine::backend::ClipSize) -> Option<usize> {
+        Some(thinfer_rows(clip))
+    }
+
     fn models(&self) -> BoxFuture<'_, Vec<yarner_engine::backend::ModelCaps>> {
         Box::pin(async move {
             let Ok(list) = self.client.models().await else {
-                return vec![];
+                return self.seen_models.lock().expect("seen models").clone();
             };
-            list.models.into_iter().map(caps).collect()
+            let list: Vec<_> = list.models.into_iter().map(caps).collect();
+            if !list.is_empty() {
+                *self.seen_models.lock().expect("seen models") = list.clone();
+            }
+            list
         })
     }
 
@@ -652,13 +768,33 @@ impl Backend for ThinferBackend {
     }
 
     fn set_vault(&self, password: Option<String>) {
+        // The vault's names are only kept while it's open.
+        self.seen_adapters.lock().expect("seen adapters").clear();
         *self.vault.lock().expect("vault") = password
             .filter(|p| !p.is_empty())
             .map(zeroize::Zeroizing::new);
     }
 
     fn adapters(&self, model: String) -> BoxFuture<'_, Option<Vec<Adapter>>> {
-        Box::pin(async move { self.adapter_list(&model).await })
+        Box::pin(async move {
+            match self.adapter_list(&model).await {
+                Some(list) => {
+                    self.seen_adapters
+                        .lock()
+                        .expect("seen adapters")
+                        .insert(model, list.clone());
+                    Some(list)
+                }
+                // Away (or refused): as last seen, while the vault is open.
+                None if self.vault_set() => self
+                    .seen_adapters
+                    .lock()
+                    .expect("seen adapters")
+                    .get(&model)
+                    .cloned(),
+                None => None,
+            }
+        })
     }
 
     fn vault_check(&self) -> BoxFuture<'_, Option<bool>> {
@@ -730,6 +866,82 @@ impl Backend for ThinferBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clip(refs: usize, frame: bool) -> Job {
+        Job::Video(yarner_engine::backend::VideoRequest {
+            model: "fasth3-omni".into(),
+            prompt: "<Picture 1> is the first frame of [Shot 1].".into(),
+            width: 832,
+            height: 480,
+            seconds: 6.0,
+            refs: vec![b"face".to_vec(); refs],
+            audio: true,
+            ref_audios: vec![b"voice".to_vec()],
+            from_video: None,
+            from_frame: frame.then(|| b"frame".to_vec()),
+            last_frame: true,
+            seed: None,
+            loras: vec![],
+        })
+    }
+
+    /// A movie clip carrying on is pinned to the clip before's kept last frame, its
+    /// references beside it (nine pictures at most, the frame counted), and asks for its
+    /// own last frame back.
+    #[test]
+    fn a_clip_carrying_on_is_pinned_to_the_last_frame() {
+        let (pinned, _) = spec(clip(10, true), None, &|_| 16).unwrap();
+        let w = serde_json::to_value(&pinned).unwrap();
+        assert_eq!(w["inputImage"], B64.encode(b"frame"));
+        assert_eq!(w["refImages"].as_array().unwrap().len(), 8);
+        assert_eq!(w["refAudios"].as_array().unwrap().len(), 1);
+        assert_eq!(w["lastFrame"], true);
+        // A cut: no frame, nine references.
+        let (cut, _) = spec(clip(10, false), None, &|_| 16).unwrap();
+        let w = serde_json::to_value(&cut).unwrap();
+        assert!(w.get("inputImage").is_none_or(|v| v.is_null()));
+        assert_eq!(w["refImages"].as_array().unwrap().len(), 9);
+    }
+
+    /// A model taking a first frame and references is known by its references (how
+    /// many, how the prompt names them), not by its one first frame.
+    #[test]
+    fn a_model_with_a_first_frame_and_references_takes_its_references() {
+        let slot = |field: &str, used: &str, max: u32, tag: Option<&str>| {
+            serde_json::json!({"field": field, "media": "image", "formats": ["png"],
+                "usedAs": used, "min": 0, "max": max, "promptTag": tag, "notes": ""})
+        };
+        let m: thinfer_client::wire::ModelInfo = serde_json::from_value(serde_json::json!({
+            "id": "fasth3-omni", "kind": "video", "title": "Omni", "default": false,
+            "downloaded": true, "pausable": false,
+            "inputs": [slot("inputImage", "firstFrame", 1, None),
+                       slot("refImages", "reference", 9, Some("<Picture {n}>"))],
+            "outputs": ["video", "audio"], "size": null, "video": null,
+        }))
+        .unwrap();
+        let c = caps(m);
+        assert_eq!(c.max_refs, 9);
+        assert_eq!(c.ref_tag.as_deref(), Some("<Picture {n}>"));
+    }
+
+    /// thinfer's own count of a clip's rows (what the engine fits clips to).
+    #[test]
+    fn a_clip_is_counted_in_rows_as_thinfer_counts_it() {
+        let rows = |pics: usize, frames: u32| {
+            thinfer_rows(&yarner_engine::backend::ClipSize {
+                width: 768,
+                height: 1344,
+                frames,
+                pictures: vec![(768, 1344); pics],
+                audio_seconds: vec![],
+                prompt_tokens: 0,
+            })
+        };
+        // 768x1344: 243 frames alone fit the 73728 rows, not beside a picture.
+        assert!(rows(0, 243) <= 73728);
+        assert!(rows(1, 243) > 73728);
+        assert!(rows(1, 226) <= 73728);
+    }
 
     /// A tool result goes back with the id of the call it answers and that call's tool
     /// name, as thinfer requires (it refuses the job otherwise).

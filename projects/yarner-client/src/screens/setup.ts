@@ -1,7 +1,9 @@
 // Story setup: the story prompt, visual style, extra direction, objects (anything the story
 // should know about, with reference pictures) and settings. Edits here apply everywhere.
+// Also the setup parts a movie's setup (movie-setup.ts) is built from.
 
-import { keepControl } from "../keep.ts";
+import { gpu, pausedBanner } from "../gpu.ts";
+import { storyKeep } from "../keep.ts";
 import {
   listModels,
   vaultAdapters,
@@ -28,8 +30,10 @@ import {
   onCleanup,
   signal,
   toast,
+  took,
   untrack,
   when,
+  type Child,
   type Signal,
 } from "../ui.ts";
 
@@ -57,8 +61,11 @@ const RESOLUTIONS: Record<"landscape" | "portrait", [number, number, string][]> 
   ],
 };
 
-/** Model settings: the label, and which of the generator's models fit it. */
-const MODEL_FIELDS: [keyof Settings, string, (m: ModelCaps) => boolean][] = [
+/** A model setting: the label, and which of the generator's models fit it. */
+export type ModelField = [keyof Settings, string, (m: ModelCaps) => boolean];
+
+/** A story's model settings. */
+const STORY_MODELS: ModelField[] = [
   ["text_model", "Text model", (m) => m.kind === "text"],
   ["image_model", "Picture model", (m) => m.kind === "image"],
   [
@@ -80,6 +87,26 @@ const MODEL_FIELDS: [keyof Settings, string, (m: ModelCaps) => boolean][] = [
   ],
   ["sound_model", "Sound model", (m) => !!m.audio && !m.audio.speech],
 ];
+
+/** The setup form's edits not saved yet: Start (and copying the setup, and leaving the
+ * page) saves them all first, so the story starts from the form as it is (2026-12-06,
+ * the user: "Why can't I just have a straightforward piece of software to fill out a
+ * form and start"). */
+const unsaved = new Set<() => Promise<void>>();
+
+/** Count `save` among the form's unsaved edits while it's on screen; saved on leaving. */
+export function keepUnsaved(save: () => Promise<void>) {
+  unsaved.add(save);
+  onCleanup(() => {
+    unsaved.delete(save);
+    save().catch((e: Error) => toast(e.message, "error"));
+  });
+}
+
+/** Save every edit on the setup form not saved yet. */
+export async function saveSetup() {
+  await Promise.all([...unsaved].map((save) => save()));
+}
 
 /** Settings fields shown as model pickers, defaulted when a story predates them. */
 const MODEL_DEFAULTS: Partial<Settings> = {
@@ -108,6 +135,7 @@ export function setupScreen(src: Source, nav: Nav): Node {
   );
 
   const play = async () => {
+    await saveSetup();
     // Started from the setup: the author, in their place, with the editing tools.
     nav.go({ to: "play", play: await authorPlay(src), edit: true });
   };
@@ -118,7 +146,9 @@ export function setupScreen(src: Source, nav: Nav): Node {
     h(
       "header",
       { class: "page-head" },
-      h("button", { class: "link", onClick: () => nav.go({ to: "home" }) }, "‹ Story home"),
+      action("‹ Story home", async () => (await saveSetup(), nav.go({ to: "home" })), {
+        class: "link",
+      }),
       h("h1", null, "Setup"),
       h("span", { class: "grow" }),
       h(
@@ -127,7 +157,11 @@ export function setupScreen(src: Source, nav: Nav): Node {
           class: "link",
           name: "new-from-setup",
           title: "Start over in a new story with this setup (this one stays)",
-          onClick: () => openNewFromSetup(src, nav, info()?.title ?? ""),
+          onClick: () =>
+            saveSetup().then(
+              () => openNewFromSetup(src, nav, info()?.title ?? "", "story"),
+              (e: Error) => toast(e.message, "error"),
+            ),
         },
         "New story from this setup",
       ),
@@ -136,18 +170,19 @@ export function setupScreen(src: Source, nav: Nav): Node {
         name: "start",
       }),
     ),
+    pausedBanner(),
     () => {
       const i = info();
       return i ? untrack(() => titleField(ed, i)) : null;
     },
     // Set the story up, start it running in the background and go: all from here.
-    keepControl(ed, () => src.info()),
+    storyKeep(ed, () => src.info(), saveSetup),
     () => (setup() ? null : h("p", { class: "muted" }, "Loading...")),
     when(setup, () => body(ed, src, setup as Signal<SetupView>, reload)),
   );
 }
 
-function titleField(ed: Editor, i: StoryInfo): Node {
+export function titleField(ed: Editor, i: StoryInfo): Node {
   const t = signal(i.title);
   return h(
     "section",
@@ -173,20 +208,12 @@ function body(
   reload: () => Promise<unknown>,
 ): Node[] {
   const promptText = (id: string) => setup.peek().prompts.find((p) => p.id === id)?.text ?? "";
-  const directionIds = computed(() =>
-    setup()
-      .prompts.map((p) => p.id)
-      .filter((id) => !["story", "style", "media"].includes(id) && !id.startsWith("here:"))
-      .join("\n"),
-  );
-  const added = signal<string[]>([]);
-  const objectIds = computed(() =>
-    setup()
-      .objects.map((o) => o.id)
-      .join("\n"),
-  );
-
   return [
+    h(
+      "p",
+      { class: "muted small", name: "applies-note" },
+      "Changes apply to every new screen from now on, anywhere in the story. Screens already written stay as they are (redo or delete them from Edit while playing).",
+    ),
     h(
       "section",
       { class: "card" },
@@ -217,94 +244,136 @@ function body(
         "Painterly, muted colors, soft light, 35mm film grain",
       ),
     ),
-    h(
-      "section",
-      { class: "card" },
-      h("h2", null, "Pictures and video"),
-      h(
-        "p",
-        { class: "muted small" },
-        "When your story should change the picture, and which moments deserve a video. The storyteller decides as it goes, by this.",
-      ),
-      promptField(
-        ed,
-        "media",
-        promptText("media") || setup.peek().media_guide_default,
-        4,
-        "When to change pictures, when to use video…",
-      ),
-    ),
-    h(
-      "section",
-      { class: "card" },
-      h("h2", null, "Extra direction"),
-      h("p", { class: "muted small" }, "Anything else the storyteller should keep in mind."),
-      () => {
-        const ids = [
-          ...directionIds().split("\n").filter(Boolean),
-          ...added().filter((x) => !directionIds().includes(x)),
-        ];
-        return untrack(() =>
-          ids.map((id) =>
-            promptField(
-              ed,
-              id,
-              promptText(id),
-              2,
-              "e.g. Keep chapters short; let the player fail.",
-              // An empty direction is no direction: removing one saves it empty (from here).
-              async () => {
-                if (promptText(id).trim()) await ed.setPrompt(id, "", null, "from_here");
-                added.update((a) => a.filter((x) => x !== id));
-                await reload();
-              },
-            ),
-          ),
-        );
-      },
-      h(
-        "button",
-        {
-          class: "link",
-          onClick: () => added.update((a) => [...a, `d${Math.random().toString(16).slice(2, 10)}`]),
-        },
-        "+ Add direction",
-      ),
-    ),
-    h(
-      "section",
-      { class: "card" },
-      h("h2", null, "Objects"),
-      h(
-        "p",
-        { class: "muted small" },
+    mediaCard(ed, promptText("media") || setup.peek().media_guide_default),
+    directionsCard(ed, setup, reload, {
+      about: "Anything else the storyteller should keep in mind.",
+      example: "e.g. Keep chapters short; let the player fail.",
+    }),
+    objectsCard(ed, src, setup, reload, {
+      title: "Objects",
+      about:
         "Anything the story should know about: people, places, things. Give each a name, a description, and reference pictures if you have them.",
-      ),
-      h("div", { class: "objects" }, () => {
-        const ids = objectIds();
-        return untrack(() =>
-          ids
-            ? ids.split("\n").map((id) =>
-                objectEditor(
-                  ed,
-                  src,
-                  () => setup().objects.find((o) => o.id === id) ?? null,
-                  () => setup().library,
-                  reload,
-                  () => setup().voice_default,
-                ),
-              )
-            : null,
-        );
-      }),
-      newObject(ed),
+      add: "Add an object",
+      movie: false,
+    }),
+    untrack(() =>
+      storySettingsCard(ed, setup.peek().settings, () => setup().objects, undefined, keepUnsaved),
     ),
-    untrack(() => settingsCard(ed, setup.peek().settings, () => setup().objects)),
   ];
 }
 
+/** Extra direction: any number of free notes for the writer. */
+export function directionsCard(
+  ed: Editor,
+  setup: Signal<SetupView>,
+  reload: () => Promise<unknown>,
+  words: { about: string; example: string },
+): Node {
+  const promptText = (id: string) => setup.peek().prompts.find((p) => p.id === id)?.text ?? "";
+  const directionIds = computed(() =>
+    setup()
+      .prompts.map((p) => p.id)
+      .filter((id) => !["story", "style", "media"].includes(id) && !id.startsWith("here:"))
+      .join("\n"),
+  );
+  const added = signal<string[]>([]);
+  return h(
+    "section",
+    { class: "card" },
+    h("h2", null, "Extra direction"),
+    h("p", { class: "muted small" }, words.about),
+    () => {
+      const ids = [
+        ...directionIds().split("\n").filter(Boolean),
+        ...added().filter((x) => !directionIds().includes(x)),
+      ];
+      return untrack(() =>
+        ids.map((id) =>
+          promptField(
+            ed,
+            id,
+            promptText(id),
+            2,
+            words.example,
+            // An empty direction is no direction: removing one saves it empty (from here).
+            async () => {
+              if (promptText(id).trim()) await ed.setPrompt(id, "", null, "from_here");
+              added.update((a) => a.filter((x) => x !== id));
+              await reload();
+            },
+          ),
+        ),
+      );
+    },
+    h(
+      "button",
+      {
+        class: "link",
+        onClick: () => added.update((a) => [...a, `d${Math.random().toString(16).slice(2, 10)}`]),
+      },
+      "+ Add direction",
+    ),
+  );
+}
+
+/** The people, places and things the writer knows about, each with its pictures (and a
+ * voice, if it talks). */
+export function objectsCard(
+  ed: Editor,
+  src: Source,
+  setup: Signal<SetupView>,
+  reload: () => Promise<unknown>,
+  words: { title: string; about: string; add: string; movie: boolean },
+): Node {
+  const objectIds = computed(() =>
+    setup()
+      .objects.map((o) => o.id)
+      .join("\n"),
+  );
+  return h(
+    "section",
+    { class: "card" },
+    h("h2", null, words.title),
+    h("p", { class: "muted small" }, words.about),
+    h("div", { class: "objects" }, () => {
+      const ids = objectIds();
+      return untrack(() =>
+        ids
+          ? ids.split("\n").map((id) =>
+              objectEditor(
+                ed,
+                src,
+                () => setup().objects.find((o) => o.id === id) ?? null,
+                () => setup().library,
+                reload,
+                () => setup().voice_default,
+                () => words.movie,
+              ),
+            )
+          : null,
+      );
+    }),
+    newObject(ed, words.add),
+  );
+}
+
+/** The story's guide to when to change pictures and which moments get a video. */
+function mediaCard(ed: Editor, text: string): Node {
+  return h(
+    "section",
+    { class: "card" },
+    h("h2", null, "Pictures and video"),
+    h(
+      "p",
+      { class: "muted small" },
+      "When your story should change the picture, and which moments deserve a video. The storyteller decides as it goes, by this.",
+    ),
+    promptField(ed, "media", text, 4, "When to change pictures, when to use video…"),
+  );
+}
+
 /** A prompt textarea that saves (everywhere) when it loses focus. */
-function promptField(
+export function promptField(
   ed: Editor,
   id: string,
   initial: string,
@@ -327,6 +396,11 @@ function promptField(
       toast((e as Error).message, "error");
     }
   };
+  keepUnsaved(async () => {
+    if (text() === saved) return;
+    await ed.setPrompt(id, text(), null, "from_here");
+    saved = text();
+  });
   return h(
     "div",
     { class: "prompt-field" },
@@ -349,13 +423,13 @@ function promptField(
   );
 }
 
-function newObject(ed: Editor): Node {
+function newObject(ed: Editor, title: string): Node {
   const name = signal("");
   const desc = signal("");
   return h(
     "form",
     { class: "new-object", onSubmit: (e: Event) => e.preventDefault() },
-    h("h3", null, "Add an object"),
+    h("h3", null, title),
     h("input", { name: "new-object-name", placeholder: "Name", ...bind(name) }),
     h("textarea", {
       name: "new-object-description",
@@ -388,6 +462,7 @@ export function objectEditor(
   library: () => MediaView[],
   refresh: () => Promise<unknown>,
   voiceDefault?: () => Voice,
+  movie: () => boolean = () => false,
 ): Node {
   const first = o()!;
   const id = first.id;
@@ -437,6 +512,9 @@ export function objectEditor(
     edits.set({});
     return r;
   };
+  keepUnsaved(async () => {
+    if (dirty()) await put(refsNow());
+  });
 
   // Attach generated pictures once they're ready.
   const attachReady = computed(() => {
@@ -596,7 +674,7 @@ export function objectEditor(
       }),
       h("span", null, "Talks (gets a voice)"),
     ),
-    when(talks, () => voiceEditor(ed, src, id, voice, o, refresh)),
+    when(talks, () => voiceEditor(ed, src, id, voice, o, refresh, movie)),
     h(
       "div",
       { class: "row" },
@@ -608,7 +686,8 @@ export function objectEditor(
       action(
         "Remove",
         async () => {
-          if (confirm(`Remove "${o()?.name}" from the story?`)) await ed.removeObject(id, null);
+          if (confirm(`Remove "${o()?.name}" from the ${movie() ? "movie" : "story"}?`))
+            await ed.removeObject(id, null);
         },
         { class: "danger link" },
       ),
@@ -629,15 +708,22 @@ function voiceEditor(
   voice: Signal<Voice>,
   o: () => ObjectView | null,
   refresh: () => Promise<unknown>,
+  movie: () => boolean,
 ): Node {
+  // A movie's video model hears one clip of each voice (its first delivery's), so only
+  // that one is shown and made.
+  const shownCount = () =>
+    movie() ? Math.min(1, voice().deliveries.length) : voice().deliveries.length;
   // A clip as it stands now (made, being made, failed), by its id.
   const clipView = (clip?: string | null) =>
     clip ? (o()?.clips.find((c) => c?.id === clip) ?? null) : null;
   const making = () =>
-    voice().deliveries.some((d) => {
-      const c = clipView(d.clip);
-      return !!d.clip && (!c || c.status === "requested");
-    });
+    voice()
+      .deliveries.slice(0, shownCount())
+      .some((d) => {
+        const c = clipView(d.clip);
+        return !!d.clip && (!c || c.status === "requested");
+      });
   // Poll while clips are being made (their "ready" event can come before we listen).
   effect(() => {
     if (!making()) return;
@@ -686,7 +772,10 @@ function voiceEditor(
       placeholder: "How it sounds: e.g. a warm, low woman's voice, a slight rasp, unhurried",
       value: () => voice().description,
       onInput: (e: Event) =>
-        voice.update((v) => ({ ...v, description: (e.target as HTMLTextAreaElement).value })),
+        voice.update((v) => ({
+          ...v,
+          description: (e.target as HTMLTextAreaElement).value,
+        })),
     }),
     h(
       "label",
@@ -696,121 +785,142 @@ function voiceEditor(
         name: "voice-words",
         value: () => voice().words,
         onInput: (e: Event) =>
-          voice.update((v) => ({ ...v, words: (e.target as HTMLInputElement).value })),
+          voice.update((v) => ({
+            ...v,
+            words: (e.target as HTMLInputElement).value,
+          })),
       }),
     ),
-    h(
-      "p",
-      { class: "muted small" },
-      "Each line is spoken in the voice of its delivery's clip, so make the clips and listen: make any again until it sounds right, or upload your own (a clean clip of one voice, 3 to 15 seconds, and what it says). With no clips, lines are spoken from the description alone, a little different each time.",
+    h("p", { class: "muted small" }, () =>
+      movie()
+        ? "The video model hears this one clip of the voice and speaks every line in it, so make it and listen: make it again until it sounds right, or upload your own (a clean clip of one voice, 3 to 15 seconds, and what it says)."
+        : "Each line is spoken in the voice of its delivery's clip, so make the clips and listen: make any again until it sounds right, or upload your own (a clean clip of one voice, 3 to 15 seconds, and what it says). With no clips, lines are spoken from the description alone, a little different each time.",
     ),
     h("div", { class: "deliveries" }, () =>
-      voice().deliveries.map((d, i) => {
-        const c = clipView(d.clip);
-        return untrack(() =>
-          h(
-            "div",
-            { class: "delivery", "data-delivery": d.name },
-            h("input", {
-              class: "delivery-name",
-              name: "delivery-name",
-              placeholder: "Name",
-              value: d.name,
-              onChange: (e: Event) => patch(i, { name: (e.target as HTMLInputElement).value }),
-            }),
-            h("input", {
-              class: "delivery-how grow",
-              name: "delivery-how",
-              placeholder: "How it's said: e.g. angry, sharp and raised",
-              value: d.how,
-              onChange: (e: Event) => patch(i, { how: (e.target as HTMLInputElement).value }),
-            }),
-            !d.clip
-              ? h("span", { class: "muted small clip-state" }, "no clip")
-              : !c || c.status === "requested"
-                ? h("span", { class: "muted small clip-state" }, "making…")
-                : c.status === "failed"
-                  ? h("span", { class: "small clip-state danger" }, "failed")
-                  : h("audio", {
-                      class: "clip",
-                      controls: true,
-                      preload: "none",
-                      src: src.mediaUrl(d.clip),
-                    }),
-            d.clip && c?.status === "ready"
-              ? h("input", {
-                  class: "delivery-words",
-                  name: "delivery-words",
-                  placeholder: "What the clip says",
-                  title: "What the clip says (with it, its delivery carries over too)",
-                  value: d.words,
-                  onChange: (e: Event) => patch(i, { words: (e.target as HTMLInputElement).value }),
-                })
-              : null,
-            action(d.clip ? "Make again" : "Make", () => make([i]), {
-              class: "link",
-              name: "delivery-make",
-              disabled: () => !described(),
-            }),
+      voice()
+        .deliveries.slice(0, shownCount())
+        .map((d, i) => {
+          const c = clipView(d.clip);
+          return untrack(() =>
             h(
-              "label",
-              { class: "button link" },
-              "Upload",
+              "div",
+              { class: "delivery", "data-delivery": d.name },
               h("input", {
-                type: "file",
-                name: "delivery-upload",
-                accept: "audio/*",
-                hidden: true,
-                onChange: async (e: Event) => {
-                  const input = e.target as HTMLInputElement;
-                  try {
-                    await upload(i, input.files);
-                  } catch (err) {
-                    toast((err as Error).message, "error");
-                  }
-                  input.value = "";
-                },
+                class: "delivery-name",
+                name: "delivery-name",
+                placeholder: "Name",
+                value: d.name,
+                onChange: (e: Event) => patch(i, { name: (e.target as HTMLInputElement).value }),
               }),
+              h("input", {
+                class: "delivery-how grow",
+                name: "delivery-how",
+                placeholder: "How it's said: e.g. angry, sharp and raised",
+                value: d.how,
+                onChange: (e: Event) => patch(i, { how: (e.target as HTMLInputElement).value }),
+              }),
+              !d.clip
+                ? h("span", { class: "muted small clip-state" }, "no clip")
+                : !c || c.status === "requested"
+                  ? h("span", { class: "muted small clip-state" }, "making…")
+                  : c.status === "failed"
+                    ? h("span", { class: "small clip-state danger" }, "failed")
+                    : h("audio", {
+                        class: "clip",
+                        controls: true,
+                        preload: "none",
+                        src: src.mediaUrl(d.clip),
+                      }),
+              c?.status === "ready" && c.took_secs != null
+                ? h("span", { class: "muted small clip-took" }, `made in ${took(c.took_secs)}`)
+                : null,
+              d.clip && c?.status === "ready"
+                ? h("input", {
+                    class: "delivery-words",
+                    name: "delivery-words",
+                    placeholder: "What the clip says",
+                    title: "What the clip says (with it, its delivery carries over too)",
+                    value: d.words,
+                    onChange: (e: Event) =>
+                      patch(i, { words: (e.target as HTMLInputElement).value }),
+                  })
+                : null,
+              action(d.clip ? "Make again" : "Make", () => make([i]), {
+                class: "link",
+                name: "delivery-make",
+                disabled: () => !described(),
+              }),
+              h(
+                "label",
+                { class: "button link" },
+                "Upload",
+                h("input", {
+                  type: "file",
+                  name: "delivery-upload",
+                  accept: "audio/*",
+                  hidden: true,
+                  onChange: async (e: Event) => {
+                    const input = e.target as HTMLInputElement;
+                    try {
+                      await upload(i, input.files);
+                    } catch (err) {
+                      toast((err as Error).message, "error");
+                    }
+                    input.value = "";
+                  },
+                }),
+              ),
+              h(
+                "button",
+                {
+                  class: "icon",
+                  title: "Remove this delivery",
+                  onClick: () =>
+                    voice.update((v) => ({
+                      ...v,
+                      deliveries: v.deliveries.filter((_, j) => j !== i),
+                    })),
+                },
+                "×",
+              ),
             ),
-            h(
-              "button",
-              {
-                class: "icon",
-                title: "Remove this delivery",
-                onClick: () =>
-                  voice.update((v) => ({
-                    ...v,
-                    deliveries: v.deliveries.filter((_, j) => j !== i),
-                  })),
-              },
-              "×",
-            ),
-          ),
-        );
-      }),
+          );
+        }),
     ),
     h(
       "div",
       { class: "row wrap" },
-      h(
-        "button",
-        {
-          class: "link",
-          name: "delivery-add",
-          onClick: () =>
-            voice.update((v) => ({
-              ...v,
-              deliveries: [...v.deliveries, { name: "", how: "", clip: null, words: "" }],
-            })),
-        },
-        "+ Add a delivery",
-      ),
+      () =>
+        movie()
+          ? null
+          : h(
+              "button",
+              {
+                class: "link",
+                name: "delivery-add",
+                onClick: () =>
+                  voice.update((v) => ({
+                    ...v,
+                    deliveries: [...v.deliveries, { name: "", how: "", clip: null, words: "" }],
+                  })),
+              },
+              "+ Add a delivery",
+            ),
       h("span", { class: "grow" }),
-      action("Make the voice", () => make(voice().deliveries.map((_, i) => i)), {
-        name: "voice-make",
-        title: "Make a clip of every delivery: one voice, the same words said each way",
-        disabled: () => !described() || !voice().deliveries.length,
-      }),
+      action(
+        "Make the voice",
+        () =>
+          make(
+            voice()
+              .deliveries.slice(0, shownCount())
+              .map((_, i) => i),
+          ),
+        {
+          name: "voice-make",
+          title: "Make a clip of every delivery shown: one voice, the same words said each way",
+          disabled: () => !described() || !voice().deliveries.length,
+        },
+      ),
     ),
   );
 }
@@ -974,25 +1084,52 @@ function loraPicker(s: Signal<Settings>, models: () => ModelCaps[]): Node {
   });
 }
 
-function settingsCard(ed: Editor, initial: Settings, objects: () => ObjectView[]): Node {
+/** A settings card's state: the form's copy of the settings, saved when asked (or with the
+ * rest of the setup form, given `register`). */
+export interface SettingsForm {
+  s: Signal<Settings>;
+  set: <K extends keyof Settings>(k: K, v: Settings[K]) => void;
+  dirty: () => boolean;
+  save: () => Promise<void>;
+  models: () => ModelCaps[];
+}
+
+export function settingsForm(
+  ed: Editor,
+  initial: Settings,
+  register?: (save: () => Promise<void>) => void,
+): SettingsForm {
   for (const [k, v] of Object.entries(MODEL_DEFAULTS))
     if ((initial as unknown as Record<string, unknown>)[k] == null)
       (initial as unknown as Record<string, unknown>)[k] = v;
   const s = signal<Settings>({ ...initial });
   const models = signal<ModelCaps[]>([]);
-  listModels().then(models.set, () => {});
-  const shape = () => s().orientation ?? "landscape";
+  // Again once the GPU is back: while paused the generator lists no models.
+  effect(() => {
+    const g = gpu();
+    if (g === null || g === "running") listModels().then(models.set, () => {});
+  });
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) =>
     s.update((x) => ({ ...x, [k]: v }));
   const dirty = () => JSON.stringify(s()) !== JSON.stringify(initial);
-  return h(
-    "section",
-    { class: "card" },
-    h("h2", null, "Settings"),
+  const save = async () => {
+    if (!dirty()) return;
+    await ed.setSettings(s(), null);
+    Object.assign(initial, s());
+    s.update((x) => ({ ...x }));
+  };
+  register?.(save);
+  return { s, set, dirty, save, models };
+}
+
+/** Model pickers for `fields`, and the LoRA adapters for the models picked. */
+export function modelPickers(f: SettingsForm, fields: ModelField[]): Child[] {
+  const { s, set, models } = f;
+  return [
     h(
       "div",
       { class: "grid2" },
-      MODEL_FIELDS.map(([k, label, fits]) =>
+      fields.map(([k, label, fits]) =>
         h("label", null, label, () => {
           const list = models().filter(fits);
           const current = String(s()[k]);
@@ -1002,7 +1139,7 @@ function settingsCard(ed: Editor, initial: Settings, objects: () => ObjectView[]
               name: k,
               onChange: (e: Event) => set(k, (e.target as HTMLSelectElement).value as never),
             },
-            // What the story uses now, even if this generator doesn't have it.
+            // What's used now, even if this generator doesn't have it.
             list.some((m) => m.id === current)
               ? null
               : h("option", { value: current, selected: true }, `${current} (not available)`),
@@ -1032,6 +1169,15 @@ function settingsCard(ed: Editor, initial: Settings, objects: () => ObjectView[]
             "No generator is connected, so its models can't be listed.",
           ),
     loraPicker(s, models),
+  ];
+}
+
+/** Shape and resolution; with `videoSize`, videos' own size too (pictures and videos
+ * otherwise share it). */
+export function sizePickers(f: SettingsForm, videoSize: boolean): Child[] {
+  const { s } = f;
+  const shape = () => s().orientation ?? "landscape";
+  return [
     h(
       "div",
       { class: "row wrap" },
@@ -1089,39 +1235,74 @@ function settingsCard(ed: Editor, initial: Settings, objects: () => ObjectView[]
         ),
       ),
     ),
-    h("label", null, "Video size", () => {
-      const [aw, ah] = [s().width, s().height];
-      const vs = s().video_size;
-      const presets = RESOLUTIONS[shape()].filter(([w, hh]) => w !== aw || hh !== ah);
-      return h(
-        "select",
-        {
-          name: "video-size",
-          onChange: (e: Event) => {
-            const v = (e.target as HTMLSelectElement).value;
-            const [w, hh] = v.split("x").map(Number);
-            s.update((x) => ({
-              ...x,
-              video_size: v === "auto" || !w ? undefined : [w, hh],
-            }));
-          },
-        },
-        h("option", { value: "auto", selected: !vs }, `Same as pictures (${aw} × ${ah})`),
-        vs && !presets.some(([w, hh]) => w === vs[0] && hh === vs[1])
-          ? h("option", { value: `${vs[0]}x${vs[1]}`, selected: true }, `${vs[0]} × ${vs[1]}`)
-          : null,
-        presets.map(([w, hh, name]) =>
-          h(
-            "option",
+    videoSize
+      ? h("label", null, "Video size", () => {
+          const [aw, ah] = [s().width, s().height];
+          const vs = s().video_size;
+          const presets = RESOLUTIONS[shape()].filter(([w, hh]) => w !== aw || hh !== ah);
+          return h(
+            "select",
             {
-              value: `${w}x${hh}`,
-              selected: !!vs && vs[0] === w && vs[1] === hh,
+              name: "video-size",
+              onChange: (e: Event) => {
+                const v = (e.target as HTMLSelectElement).value;
+                const [w, hh] = v.split("x").map(Number);
+                s.update((x) => ({
+                  ...x,
+                  video_size: v === "auto" || !w ? undefined : [w, hh],
+                }));
+              },
             },
-            `${name} (${w} × ${hh})`,
-          ),
-        ),
-      );
-    }),
+            h("option", { value: "auto", selected: !vs }, `Same as pictures (${aw} × ${ah})`),
+            vs && !presets.some(([w, hh]) => w === vs[0] && hh === vs[1])
+              ? h("option", { value: `${vs[0]}x${vs[1]}`, selected: true }, `${vs[0]} × ${vs[1]}`)
+              : null,
+            presets.map(([w, hh, name]) =>
+              h(
+                "option",
+                {
+                  value: `${w}x${hh}`,
+                  selected: !!vs && vs[0] === w && vs[1] === hh,
+                },
+                `${name} (${w} × ${hh})`,
+              ),
+            ),
+          );
+        })
+      : null,
+  ];
+}
+
+/** The card's save button. */
+export function saveSettingsButton(f: SettingsForm): Node {
+  return action(
+    "Save settings",
+    async () => {
+      await f.save();
+      toast("Settings saved.");
+    },
+    { class: "primary", disabled: () => !f.dirty() },
+  );
+}
+
+/** A story's settings. */
+export function storySettingsCard(
+  ed: Editor,
+  initial: Settings,
+  objects: () => ObjectView[],
+  note?: string,
+  /** Given the card's save, for a form that saves everything at once (the setup's). */
+  register?: (save: () => Promise<void>) => void,
+): Node {
+  const f = settingsForm(ed, initial, register);
+  const { s, set } = f;
+  return h(
+    "section",
+    { class: "card" },
+    h("h2", null, "Settings"),
+    note ? h("p", { class: "muted small" }, note) : null,
+    ...modelPickers(f, STORY_MODELS),
+    ...sizePickers(f, true),
     h(
       "p",
       { class: "muted small" },
@@ -1179,6 +1360,31 @@ function settingsCard(ed: Editor, initial: Settings, objects: () => ObjectView[]
         onChange: (e: Event) =>
           set("choice_max", Math.max(0, Number((e.target as HTMLInputElement).value) || 0)),
       }),
+    ),
+    h(
+      "label",
+      null,
+      "Generating in the background fills in",
+      h(
+        "select",
+        {
+          name: "fill_order",
+          onChange: (e: Event) =>
+            set(
+              "fill_order",
+              (e.target as HTMLSelectElement).value as NonNullable<Settings["fill_order"]>,
+            ),
+        },
+        (
+          [
+            ["deep", "Far: one line on to its ending first (fastest)"],
+            ["balanced", "Balanced: the likeliest screens first"],
+            ["wide", "Wide: the options left behind first (slower per screen)"],
+          ] as const
+        ).map(([v, label]) =>
+          h("option", { value: v, selected: () => (s().fill_order ?? "balanced") === v }, label),
+        ),
+      ),
     ),
     h(
       "label",
@@ -1259,16 +1465,6 @@ function settingsCard(ed: Editor, initial: Settings, objects: () => ObjectView[]
         "Sound effects and background sounds (each is slow to make, so they're rare)",
       ),
     ),
-
-    action(
-      "Save settings",
-      async () => {
-        await ed.setSettings(s(), null);
-        Object.assign(initial, s());
-        s.update((x) => ({ ...x }));
-        toast("Settings saved.");
-      },
-      { class: "primary", disabled: () => !dirty() },
-    ),
+    saveSettingsButton(f),
   );
 }

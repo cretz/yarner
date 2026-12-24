@@ -2,9 +2,14 @@
 // Routes live in the location hash and carry ids only, never story content.
 
 import { checkServer, onLocked, StoryApi } from "./api.ts";
+import { movieScreen } from "./play/movie.ts";
 import { playScreen } from "./play/play.ts";
 import { clearThumbs } from "./map.ts";
+import type { Kind } from "./api.ts";
 import { homeScreen } from "./screens/home.ts";
+import { movieHomeScreen } from "./screens/movie-home.ts";
+import { movieSetupScreen } from "./screens/movie-setup.ts";
+import { radioHomeScreen, radioScreen, radioSetupScreen } from "./screens/radio.ts";
 import { setupScreen } from "./screens/setup.ts";
 import { titleScreen } from "./screens/title.ts";
 import type { Source } from "./source.ts";
@@ -106,7 +111,19 @@ function forget() {
   clearThumbs();
 }
 
-onLocked(() => {
+onLocked((handle) => {
+  // Another story on the list locked (left idle and locked by the server): it leaves
+  // the list; the story open here stays open (2026-12-05: a probe of a stale story on
+  // the list forgot the movie being watched).
+  if (handle && handle !== sessionStorage.getItem(KEY)) {
+    try {
+      const list: string[] = JSON.parse(sessionStorage.getItem("yarner.opened") ?? "[]");
+      sessionStorage.setItem("yarner.opened", JSON.stringify(list.filter((h) => h !== handle)));
+    } catch {
+      /* storage off: nothing kept anyway */
+    }
+    return;
+  }
   if (!src) return;
   forget();
   nav.go({
@@ -119,9 +136,49 @@ addEventListener("popstate", () => nav.go(src ? parseHash() : { to: "title" }));
 
 function screen(r: Route): Node {
   if (r.to === "title" || !src) return titleScreen(nav, r.to === "title" ? r.msg : undefined);
-  if (r.to === "setup") return src.edit ? setupScreen(src, nav) : homeScreen(src, nav);
-  if (r.to === "play") return playScreen(src, r.play, nav, !!r.edit);
-  return homeScreen(src, nav);
+  const s = src;
+  // A story and a movie are different things: each has its own screens.
+  if (r.to === "setup" && s.edit)
+    return byKind(s, {
+      story: () => setupScreen(s, nav),
+      movie: () => movieSetupScreen(s, nav),
+      radio: () => radioSetupScreen(s, nav),
+    });
+  if (r.to === "play")
+    return byKind(s, {
+      story: () => playScreen(s, r.play, nav, !!r.edit),
+      movie: () => movieScreen(s, r.play, nav, !!r.edit),
+      radio: () => radioScreen(s, r.play, nav),
+    });
+  return byKind(s, {
+    story: () => homeScreen(s, nav),
+    movie: () => movieHomeScreen(s, nav),
+    radio: () => radioHomeScreen(s, nav),
+  });
+}
+
+/** What the open project is (asked once per project). */
+const kinds = new WeakMap<Source, Promise<Kind>>();
+function kindOf(s: Source): Promise<Kind> {
+  let k = kinds.get(s);
+  if (!k) {
+    k = s.info().then(
+      (v) => v.kind ?? "story",
+      () => "story" as Kind,
+    );
+    kinds.set(s, k);
+  }
+  return k;
+}
+
+/** The screen for the open project's kind (nothing until it's known). */
+function byKind(s: Source, screens: Record<Kind, () => Node>): Node {
+  const kind = signal<Kind | null>(null);
+  void kindOf(s).then(kind.set);
+  return h("div", { class: "contents" }, () => {
+    const k = kind();
+    return k ? untrack(screens[k]) : null;
+  });
 }
 
 async function start() {

@@ -23,17 +23,21 @@ export function scene(
   // Pictures decoded ahead (the next screen), so they appear with their text. Media is
   // served no-store, so the decoded element itself is kept and used.
   const prepared = new Map<string, HTMLImageElement>();
+  // A picture tried again (or an earlier take put back) is a new picture under the same
+  // id: its take tells them apart, and its address changes with it.
+  const key = (m: MediaView) => (m.take ? `${m.id}#${m.take}` : m.id);
+  const src = (m: MediaView) => (m.take ? `${url(m.id)}?take=${m.take}` : url(m.id));
 
   /** Fetch and decode a picture before it's needed (bounded wait). */
   async function prepare(m: MediaView | null | undefined): Promise<void> {
-    if (!m || m.status !== "ready" || m.id === shown || prepared.has(m.id)) return;
+    if (!m || m.status !== "ready" || key(m) === shown || prepared.has(key(m))) return;
     if (m.kind === "video" || (m.mime ?? "").startsWith("video/")) return;
     const img = h("img", {
       class: "layer",
       alt: m.caption,
       decoding: "async",
     }) as HTMLImageElement;
-    img.src = url(m.id);
+    img.src = src(m);
     const ok = await Promise.race([
       img.decode().then(
         () => true,
@@ -42,16 +46,16 @@ export function scene(
       new Promise<boolean>((r) => setTimeout(() => r(false), 4000)),
     ]);
     if (ok) {
-      prepared.set(m.id, img);
+      prepared.set(key(m), img);
       // Keep a few at most.
       while (prepared.size > 4) prepared.delete(prepared.keys().next().value!);
     }
   }
 
   const swap = (m: MediaView) => {
-    loading = m.id;
-    const ready = prepared.get(m.id);
-    prepared.delete(m.id);
+    loading = key(m);
+    const ready = prepared.get(key(m));
+    prepared.delete(key(m));
     const video = m.kind === "video" || (m.mime ?? "").startsWith("video/");
     const node: HTMLElement =
       ready ??
@@ -67,9 +71,9 @@ export function scene(
           })
         : h("img", { class: "layer", alt: m.caption, decoding: "async" }));
     const done = () => {
-      if (loading !== m.id) return;
+      if (loading !== key(m)) return;
       loading = null;
-      shown = m.id;
+      shown = key(m);
       painting.set(false);
       playing.set(node instanceof HTMLVideoElement ? node : null);
       el.append(node);
@@ -78,7 +82,7 @@ export function scene(
       setTimeout(() => old.forEach((c) => c.remove()), FADE_MS + 50);
     };
     const failed = () => {
-      if (loading === m.id) loading = null;
+      if (loading === key(m)) loading = null;
       painting.set(false);
     };
     if (node instanceof HTMLVideoElement) {
@@ -98,11 +102,11 @@ export function scene(
       });
       node.addEventListener("loadeddata", done, { once: true });
       node.addEventListener("error", failed, { once: true });
-      node.src = url(m.id);
+      node.src = src(m);
     } else if (ready) {
       done();
     } else {
-      (node as HTMLImageElement).src = url(m.id);
+      (node as HTMLImageElement).src = src(m);
       (node as HTMLImageElement).decode().then(done, failed);
     }
   };
@@ -110,7 +114,7 @@ export function scene(
   effect(() => {
     const m = media();
     if (!m || m.kind === "audio") return painting.set(false);
-    if (m.id === shown || m.id === loading) return;
+    if (key(m) === shown || key(m) === loading) return;
     if (m.status === "requested") return painting.set(true);
     if (m.status === "failed") return painting.set(false);
     painting.set(true);

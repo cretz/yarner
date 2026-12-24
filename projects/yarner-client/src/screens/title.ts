@@ -1,6 +1,8 @@
-// Title screen: open stories with a passphrase, create one, or import a bundle.
+// Title screen: open stories and movies with a passphrase, make one (a story or a movie,
+// picked here for good), or import a bundle.
 
 import {
+  ApiError,
   clearAll,
   createStory,
   importBundle,
@@ -8,9 +10,11 @@ import {
   StoryApi,
   unlock,
   vaultState,
+  type Kind,
   type StoryRef,
 } from "../api.ts";
 import { openBundle } from "../bundle.ts";
+import { pausedBanner } from "../gpu.ts";
 import type { Nav } from "../main.ts";
 import { action, bind, h, modal, signal, toast, untrack } from "../ui.ts";
 
@@ -24,10 +28,15 @@ type Tab = "open" | "new" | "import" | "file";
 let opened: StoryRef[] = [];
 const OPENED = "yarner.opened";
 
-function keep(list: StoryRef[]) {
+/** The list is `list`; the tab keeps its handles and `also` (stories not reached just now). */
+function keep(list: StoryRef[], also: string[] = []) {
   opened = list;
+  const handles = [
+    ...list.map((s) => s.handle),
+    ...also.filter((h) => !list.some((s) => s.handle === h)),
+  ];
   try {
-    if (list.length) sessionStorage.setItem(OPENED, JSON.stringify(list.map((s) => s.handle)));
+    if (handles.length) sessionStorage.setItem(OPENED, JSON.stringify(handles));
     else sessionStorage.removeItem(OPENED);
   } catch {
     /* storage off: the list lasts until a refresh */
@@ -51,20 +60,36 @@ function storedHandles(): string[] | null {
 async function restore(): Promise<StoryRef[]> {
   const handles = storedHandles();
   if (!handles) return opened;
+  // Only a story the server says is locked or gone leaves the list: one that didn't
+  // answer just now (a blip) stays in the tab for next time.
   const fresh = await Promise.all(
     handles
       .filter((h) => !opened.some((s) => s.handle === h))
       .map((handle) =>
         new StoryApi(handle)
           .info()
-          .then((i) => ({ handle, id: i.id, title: i.title }) as StoryRef)
-          .catch(() => null),
+          .then((i) => ({
+            handle,
+            story: { handle, id: i.id, title: i.title, kind: i.kind } as StoryRef,
+          }))
+          .catch((e: unknown) => ({
+            handle,
+            story: null,
+            gone: e instanceof ApiError && (e.status === 401 || e.status === 404),
+          })),
       ),
   );
   const now = storedHandles() ?? handles;
   const merged = [...opened];
-  for (const s of fresh) if (s && !merged.some((o) => o.handle === s.handle)) merged.push(s);
-  keep(merged.filter((s) => now.includes(s.handle)));
+  for (const f of fresh)
+    if (f.story && !merged.some((o) => o.handle === f.handle)) merged.push(f.story);
+  const unreached = fresh
+    .filter((f) => !f.story && !("gone" in f && f.gone) && now.includes(f.handle))
+    .map((f) => f.handle);
+  keep(
+    merged.filter((s) => now.includes(s.handle)),
+    unreached,
+  );
   return opened;
 }
 
@@ -91,9 +116,9 @@ export function titleScreen(nav: Nav, msg?: string): Node {
   });
   const allTabs: [Tab, string][] = [
     ["open", "Open"],
-    ["new", "New story"],
+    ["new", "New"],
     ["import", "Import"],
-    ["file", "Play a file"],
+    ["file", "Open a file"],
   ];
   const tabs = () => (online() ? allTabs : allTabs.filter(([t]) => t === "file"));
   return h(
@@ -104,8 +129,9 @@ export function titleScreen(nav: Nav, msg?: string): Node {
       "div",
       { class: "title-card" },
       h("h1", { class: "logo" }, "yarner"),
-      h("p", { class: "tagline" }, "Build and play interactive adventure stories."),
+      h("p", { class: "tagline" }, "Make interactive adventure stories, and movies."),
       msg ? h("p", { class: "notice" }, msg) : null,
+      () => (online() ? pausedBanner() : null),
       h("nav", { class: "tabs" }, () =>
         tabs().map(([t, label]) =>
           h(
@@ -120,7 +146,6 @@ export function titleScreen(nav: Nav, msg?: string): Node {
         ),
       ),
       () =>
-        // Hidden until it works (2026-11-21: stories still opened after clearing).
         online()
           ? h(
               "button",
@@ -129,14 +154,16 @@ export function titleScreen(nav: Nav, msg?: string): Node {
                 onClick: async () => {
                   if (
                     !confirm(
-                      "Delete EVERY story on this server, with all their pictures, video and saves? There is no undo.",
+                      "Delete EVERY story and movie on this server, with all their pictures, video and saves? There is no undo.",
                     )
                   )
                     return;
                   try {
                     const r = await clearAll();
                     keep([]);
-                    toast(`Deleted ${r.deleted} ${r.deleted === 1 ? "story" : "stories"}.`);
+                    toast(
+                      `Deleted ${r.deleted} ${r.deleted === 1 ? "story or movie" : "stories and movies"}.`,
+                    );
                     location.hash = "#/";
                     location.reload();
                   } catch (e) {
@@ -144,7 +171,7 @@ export function titleScreen(nav: Nav, msg?: string): Node {
                   }
                 },
               },
-              "Clear all stories",
+              "Clear everything",
             )
           : null,
       () => (online() ? vaultButton() : null),
@@ -184,7 +211,7 @@ function vaultButton(): Node {
         h(
           "p",
           { class: "muted small" },
-          "Opens your thinfer adapter vault: then pick which adapters each story uses, per model, in its Settings. Kept in memory only, never saved.",
+          "Opens your thinfer adapter vault: then pick which adapters each story or movie uses, per model, in its Settings. Kept in memory only, never saved.",
         ),
         h(
           "label",
@@ -206,7 +233,8 @@ function vaultButton(): Node {
               const r = await setVault(pw());
               set.set(r.set);
               if (r.refused) return toast("That password doesn't open the vault.", "error");
-              if (r.set) toast("Vault open: pick adapters per model in a story's Settings.");
+              if (r.set)
+                toast("Vault open: pick adapters per model in a story's or movie's Settings.");
               else toast("The generator here doesn't take a LoRA vault.", "error");
               close();
             },
@@ -237,8 +265,12 @@ function openForm(nav: Nav): Node {
   const submit = async () => {
     if (!pass()) return;
     const s = await unlock(pass());
-    // Opened before with another passphrase: kept in the list too.
-    keep([...opened.filter((o) => !s.some((x) => x.handle === o.handle)), ...s]);
+    // Opened before with another passphrase: kept in the list too, and so is every story
+    // the tab has that isn't on it yet (a list still being brought up to date).
+    keep(
+      [...opened.filter((o) => !s.some((x) => x.handle === o.handle)), ...s],
+      storedHandles() ?? [],
+    );
     found.set(opened);
   };
   return h(
@@ -267,16 +299,25 @@ function openForm(nav: Nav): Node {
       const s = found();
       if (!s) return null;
       return untrack(() => {
-        if (!s.length) return h("p", { class: "muted" }, "No stories open with that passphrase.");
+        if (!s.length) return h("p", { class: "muted" }, "Nothing opens with that passphrase.");
         return h(
           "div",
           { class: "story-list" },
-          h("p", { class: "muted" }, "Pick a story:"),
+          h("p", { class: "muted" }, "Pick one:"),
           s.map((r) =>
             h(
               "button",
-              { class: "story-pick", onClick: () => nav.open(r.handle) },
-              r.title || "Untitled",
+              {
+                class: "story-pick",
+                "data-kind": r.kind ?? "story",
+                onClick: () => nav.open(r.handle),
+              },
+              h("span", { class: "story-pick-title" }, r.title || "Untitled"),
+              h(
+                "span",
+                { class: "kind-tag" },
+                r.kind === "movie" ? "Movie" : r.kind === "radio" ? "Radio" : "Story",
+              ),
             ),
           ),
         );
@@ -295,12 +336,12 @@ function fileForm(nav: Nav): Node {
     h(
       "p",
       { class: "muted" },
-      "Play an exported story in this browser. Nothing is stored: closing the tab forgets it.",
+      "Play an exported story, or watch an exported movie, in this browser. Nothing is stored: closing the tab forgets it.",
     ),
     h(
       "label",
       null,
-      "Story file",
+      "File",
       h("input", {
         type: "file",
         name: "story-file",
@@ -319,7 +360,7 @@ function fileForm(nav: Nav): Node {
         ...bind(pass),
       }),
     ),
-    action("Play", async () => nav.openSource(await openBundle(file()!, pass())), {
+    action("Open", async () => nav.openSource(await openBundle(file()!, pass())), {
       class: "primary",
       type: "submit",
       disabled: () => !file() || !pass(),
@@ -327,10 +368,26 @@ function fileForm(nav: Nav): Node {
   );
 }
 
-const WARNING =
-  "There is no recovery. Your story is encrypted with this passphrase and nobody can open it without it: if you forget it, the story is gone for good.";
+const warning = (kind: Kind | "story or movie") =>
+  `There is no recovery. Your ${kind} is encrypted with this passphrase and nobody can open it without it: if you forget it, the ${kind} is gone for good.`;
+
+/** What each kind is, for the choice when making one. */
+const KINDS: [Kind, string, string][] = [
+  ["story", "Story", "Read it screen by screen, with pictures, and choose what happens."],
+  [
+    "movie",
+    "Movie",
+    "A film made of video clips, made in the background and watched start to end.",
+  ],
+  [
+    "radio",
+    "Radio",
+    "A station that plays songs made for it from a vibe you describe, and keeps them all.",
+  ],
+];
 
 function newForm(nav: Nav): Node {
+  const kind = signal<Kind>("story");
   const title = signal("");
   const pass = signal("");
   const confirm = signal("");
@@ -343,6 +400,26 @@ function newForm(nav: Nav): Node {
   return h(
     "form",
     { class: "form", onSubmit: (e: Event) => e.preventDefault() },
+    h(
+      "div",
+      { class: "kind-pick", role: "radiogroup" },
+      KINDS.map(([k, label, about]) =>
+        h(
+          "button",
+          {
+            type: "button",
+            role: "radio",
+            name: `kind-${k}`,
+            class: "kind-option",
+            "class:on": () => kind() === k,
+            "aria-checked": () => String(kind() === k),
+            onClick: () => kind.set(k),
+          },
+          h("strong", null, label),
+          h("span", { class: "muted small" }, about),
+        ),
+      ),
+    ),
     h(
       "label",
       null,
@@ -371,13 +448,13 @@ function newForm(nav: Nav): Node {
         ...bind(confirm),
       }),
     ),
-    h("p", { class: "warning" }, WARNING),
+    () => h("p", { class: "warning" }, warning(kind())),
     () =>
       pass() || confirm() ? h("p", { class: "muted small" }, problem() ?? "Looks good.") : null,
     action(
-      "Create story",
+      () => `Create ${kind() === "radio" ? "station" : kind()}`,
       async () => {
-        const r = await createStory(title().trim() || "Untitled", pass());
+        const r = await createStory(title().trim() || "Untitled", pass(), kind());
         nav.open(r.handle, { to: "setup" });
       },
       { class: "primary", type: "submit", disabled: () => !!problem() },
@@ -446,10 +523,10 @@ function importForm(nav: Nav): Node {
         ...bind(confirm),
       }),
     ),
-    h("p", { class: "warning" }, WARNING),
+    h("p", { class: "warning" }, warning("story or movie")),
     () => h("p", { class: "muted small" }, problem() ?? "Ready to import."),
     action(
-      "Import story",
+      "Import",
       async () => {
         const r = await importBundle(file()!, bundlePass(), pass());
         nav.open(r.handle);

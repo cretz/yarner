@@ -23,6 +23,11 @@ getrandom = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+# A movie's clips: their last frames (H.264 decode, built from source) and the film
+# joined into one mp4.
+mp4 = "0.14"
+openh264 = "0.9"
+png = "0.17"
 rcgen = "0.14"
 region = "4"
 libc = "0.2"
@@ -44,10 +49,25 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1", features = ["derive"] }
 zip = { version = "2", default-features = false }
 # thinfer's client (wire types, sealed jobs), pinned to a commit on thinfer's `next-work`.
-thinfer-client = { git = "https://github.com/cretz/thinfer", rev = "7857f42e41d568a3a5c10990868fa62077a19bb5" }
+thinfer-client = { git = "https://github.com/cretz/thinfer", rev = "57f7403e271b05761fcae511fe36101aeb24fa62" }
 yarner-format = { path = "yarner-format" }
 yarner-engine = { path = "yarner-engine", default-features = false }
 yarner-testkit = { path = "yarner-testkit" }
 
 [profile.release]
 panic = "abort"
+
+# Crypto optimized in debug builds too: a full-strength key derivation (64 MiB, 3 passes)
+# unoptimized took long enough on a busy machine to time out the browser suite's export.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3

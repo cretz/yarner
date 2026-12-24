@@ -120,7 +120,8 @@ impl Player {
             },
             Some(b) if b.next.exits() == 0 => "ended",
             Some(b) => {
-                let exit = exit.unwrap_or(0) as usize;
+                let exit = yarner_engine::model::decided_exit(&self.graph, &path)
+                    .unwrap_or(exit.unwrap_or(0) as usize);
                 match self.graph.follow(&b.id, exit, None) {
                     Some(c) if exit < b.next.exits() => {
                         let id = c.id.clone();
@@ -141,7 +142,19 @@ impl Player {
     /// The story map with `path` as the current one.
     pub fn map(&self, path: &str) -> Result<String, JsError> {
         let path = parse_path(path)?;
-        let v = view::map_view(&self.graph, &self.plays, &path, &Default::default());
+        let v = view::map_view(&self.graph, &self.plays, &path, &view::MapBusy::default());
+        Ok(serde_json::to_string(&v).expect("json"))
+    }
+
+    /// Whether the story is a movie (played as one film).
+    pub fn is_movie(&self) -> bool {
+        yarner_engine::movie::is_movie(&self.graph)
+    }
+
+    /// A movie's film along `path` (same shape as the server's `/film`).
+    pub fn film(&self, path: &str) -> Result<String, JsError> {
+        let path = parse_path(path)?;
+        let v = yarner_engine::movie::film_view(&self.graph, &path);
         Ok(serde_json::to_string(&v).expect("json"))
     }
 

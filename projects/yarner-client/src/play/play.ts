@@ -26,7 +26,7 @@ import {
   when,
   type Child,
 } from "../ui.ts";
-import { editPanel } from "./edit.ts";
+import { editPanel, queueWakeLock } from "./edit.ts";
 import {
   autoDelay,
   DEFAULT_PREFS,
@@ -95,7 +95,7 @@ const waitNote = (state: string, x?: { line?: number; loading?: boolean }) => {
  * A small progress ring: fills as the work goes (writing, painting, filming); spins while
  * it's waiting its turn (no progress yet).
  */
-function ring(progress: () => number | undefined | null): Node {
+export function ring(progress: () => number | undefined | null): Node {
   const R = 7;
   const C = 2 * Math.PI * R;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -158,8 +158,9 @@ const report = (e: unknown) => toast(e instanceof Error ? e.message : String(e),
 export function playScreen(src: Source, playId: string, nav: Nav, withEdit = false): Node {
   // The editing tools only in Play & edit (and only where the story can be edited).
   const ed = withEdit ? src.edit : null;
-  // Lines can only go as far as they're written: a story file, or no generator connected.
-  const fixed = () => src.kind === "bundle" || !generatorOn();
+  // Lines can only go as far as they're written: a story file, no generator connected, or
+  // a story marked finished.
+  const fixed = () => src.kind === "bundle" || !generatorOn() || !!view()?.finished;
   const view = signal<PlayView | null>(null);
   const lineIdx = signal(0);
   const typed = signal(0);
@@ -170,6 +171,7 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
   const auto = signal(false);
   const hidden = signal(false);
   const editing = signal(false);
+  queueWakeLock(editing);
   const prefs = signal(DEFAULT_PREFS);
   const queue = signal<QueueEntry[]>([]);
   const writing = signal<Writing | null>(null);
@@ -511,17 +513,16 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
   });
 
   /**
-   * Steer: a direction for the story from here on (a lasting one, like a story prompt
-   * from this beat; steering again replaces it from that point), or for just the next
-   * beat. Beats written ahead are rewritten to follow it before you reach them.
+   * Steer: a direction for the whole story (or its pictures) from now on; steering again
+   * replaces it. Screens already written stay as they are.
    */
   const openSteer = () => {
     const b = beat();
     const steerEd = src.edit;
     if (!b || !steerEd) return;
     const text = signal("");
-    const span = signal<"from_here" | "next" | "pictures">("from_here");
-    const opt = (v: "from_here" | "next" | "pictures", label: string) =>
+    const span = signal<"story" | "pictures">("story");
+    const opt = (v: "story" | "pictures", label: string) =>
       h(
         "label",
         { class: "check" },
@@ -551,29 +552,29 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
         h(
           "div",
           { class: "radios" },
-          opt("from_here", "The story, from here on"),
-          opt("next", "Just the next beat"),
-          opt("pictures", "Pictures and video, from here on"),
+          opt("story", "The story"),
+          opt("pictures", "Pictures and video"),
         ),
         h("p", { class: "muted small" }, () =>
           span() === "pictures"
-            ? 'Added word for word to every picture and video made from here, e.g. "she looks straight at the viewer". Steering pictures again replaces it.'
-            : "Anything already written ahead is rewritten to follow it (pictures too) before you get there. What you've seen stays.",
+            ? 'Added word for word to every picture and video made from now on, e.g. "she looks straight at the viewer". Steering pictures again replaces it.'
+            : "For everything written from now on, anywhere in the story. Screens already written stay. Steering again replaces it.",
         ),
         action(
           "Steer",
           async () => {
             const t = text().trim();
-            if (span() === "next") await steerEd.setPrompt(`next:${b.id}`, t, b.id, "next");
-            else if (span() === "pictures")
-              await steerEd.setPrompt("pictures", t, b.id, "from_here");
-            else await steerEd.setPrompt("steer", t, b.id, "from_here");
+            // The whole story, from now on.
+            await steerEd.setPrompt(
+              span() === "pictures" ? "pictures" : "steer",
+              t,
+              null,
+              "from_here",
+            );
             toast(
-              span() === "next"
-                ? "The next beat will go that way."
-                : span() === "pictures"
-                  ? "Every picture and video from here will have that."
-                  : "The story will go that way from here.",
+              span() === "pictures"
+                ? "Every picture and video from now on will have that."
+                : "The story will go that way from now on.",
             );
             close();
           },
@@ -697,7 +698,7 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
   // Voices and sounds: each line's voice as it shows (the next line or moving on cuts
   // it), sound effects at their lines, the scene's background sound throughout.
   const au = sound(src.mediaUrl.bind(src));
-  onCleanup(() => au.stop());
+  onCleanup(() => au.dispose());
   effect(() => au.setVolume(prefs().volume));
   let spokenAt = "";
   effect(() => {
@@ -759,7 +760,11 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
         !fixed() && generatorOn() && b.own_choices && src.ownChoice ? ownChoiceBox() : null,
         // In a read-only copy, the line may stop where its last player stopped.
         fixed() && b.next.choices.every((c) => !c.ready)
-          ? h("p", { class: "choices-note" }, "This copy of the story ends here.")
+          ? h(
+              "p",
+              { class: "choices-note" },
+              view()?.finished ? "The story ends here." : "This copy of the story ends here.",
+            )
           : null,
       );
     });
@@ -892,7 +897,9 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
             ? !c()?.ready
               ? src.kind === "bundle"
                 ? "Nobody took this path in this story."
-                : "Not written yet, and no generator is connected to write it."
+                : view()?.finished
+                  ? "Not written: the story is marked finished."
+                  : "Not written yet, and no generator is connected to write it."
               : ""
             : (WAIT_TITLE[state()] ?? ""),
         "class:favored": () => favored() === i && !c()?.ready,
@@ -1056,6 +1063,24 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
     }),
   );
 
+  // On a screen that was deleted (by an edit, or a save from before one): say so, and
+  // go back to the closest one still there.
+  const deletedCard = (): Child =>
+    h(
+      "div",
+      { class: "endcard deleted", onClick: stop },
+      h("h2", null, "This screen was deleted"),
+      h("p", { class: "muted" }, "It was removed from the story after you got here."),
+      h(
+        "div",
+        { class: "row center" },
+        action("Go to the closest remaining", async () => apply(await src.toRemaining(playId)), {
+          class: "primary",
+          name: "to-remaining",
+        }),
+      ),
+    );
+
   const endCard = (): Child =>
     h(
       "div",
@@ -1190,6 +1215,7 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
           )
         : null,
     when(ended, endCard),
+    when(() => view()?.deleted != null, deletedCard),
     // Choices sit right above the dialogue, in one column with it.
     // Tracked directly (not `when`, which doesn't follow what's inside): the list is
     // rebuilt when a choice is added, so your own shows at once.

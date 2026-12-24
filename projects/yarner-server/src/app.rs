@@ -22,7 +22,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yarner_engine::backend::Backend;
-use yarner_engine::model::{Anchor, RefImage, Scope, Settings};
+use yarner_engine::model::{Anchor, Kind, RefImage, Scope, Settings};
 use yarner_engine::{Config, Engine, EngineError};
 use yarner_format::Install;
 
@@ -32,6 +32,9 @@ pub struct Open {
     pub last_activity: Instant,
     pub clients: usize,
     pub keep_until: Option<Instant>,
+    /// A movie made in the background until it's done (its last clip written and every
+    /// clip made), not for a block of hours.
+    pub until_done: bool,
 }
 
 pub struct AppState {
@@ -168,6 +171,7 @@ pub fn router(state: Shared) -> Router {
         .route("/delete", post(delete_story))
         .route("/new-from-setup", post(new_from_setup))
         .route("/keep", post(keep))
+        .route("/finished", post(set_finished))
         .route("/title", post(set_title))
         .route("/passphrase", post(change_passphrase))
         .route("/setup", get(setup))
@@ -184,19 +188,31 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/media/generate", post(generate_media))
         .route("/media/{id}", get(media))
+        .route("/media/{id}/about", get(media_about))
+        .route("/media/{id}/retry", post(retry_media))
+        .route("/media/{id}/put-back", post(put_back_media))
         .route("/plays", get(list_plays).post(new_play))
         .route("/plays/{p}", get(play).delete(delete_play))
+        .route("/plays/{p}/plan", get(plan_view))
         .route("/plays/{p}/advance", post(advance))
         .route("/plays/{p}/back", post(back))
         .route("/plays/{p}/rewind", post(rewind))
         .route("/plays/{p}/jump", post(jump))
         .route("/plays/{p}/rerun", post(rerun))
+        .route("/plays/{p}/delete", post(delete_from))
+        .route("/plays/{p}/to-remaining", post(to_remaining))
         .route("/plays/{p}/fork", post(fork))
         .route("/plays/{p}/version", post(version))
         .route("/plays/{p}/favor", post(favor))
         .route("/plays/{p}/keep-going", post(keep_going))
         .route("/plays/{p}/own-choice", post(own_choice))
         .route("/plays/{p}/save", post(save))
+        .route("/radio/{p}", get(radio_view))
+        .route("/radio/{p}/next", post(radio_next))
+        .route("/radio/{p}/play", post(radio_play))
+        .route("/radio/request", post(radio_request))
+        .route("/radio/react", post(radio_react))
+        .route("/radio/delete", post(radio_delete))
         .route("/saves", get(saves))
         .route("/saves/{id}/load", post(load))
         .route("/saves/{id}", delete(delete_save))
@@ -204,6 +220,8 @@ pub fn router(state: Shared) -> Router {
         .route("/prefs", get(get_prefs).post(set_prefs))
         .route("/queue", get(queue))
         .route("/export", post(export))
+        .route("/film", get(film_view))
+        .route("/film.mp4", get(film_mp4))
         .route("/export/report", get(export_report))
         .route("/ws", get(ws));
     let generator = state.generator;
@@ -260,6 +278,8 @@ struct StoryRef {
     handle: String,
     id: String,
     title: String,
+    /// A story or a movie.
+    kind: Kind,
 }
 
 fn open_story(s: &Shared, story: yarner_format::Story) -> R<StoryRef> {
@@ -270,6 +290,7 @@ fn open_story(s: &Shared, story: yarner_format::Story) -> R<StoryRef> {
             handle: h.clone(),
             id,
             title: o.title.clone(),
+            kind: o.engine.kind(),
         });
     }
     let title = meta_of(&story).title;
@@ -290,12 +311,15 @@ fn open_story(s: &Shared, story: yarner_format::Story) -> R<StoryRef> {
             last_activity: Instant::now(),
             clients: 0,
             keep_until: None,
+            until_done: false,
         },
     );
+    let kind = open[&h].engine.kind();
     Ok(StoryRef {
         handle: h,
         id,
         title,
+        kind,
     })
 }
 
@@ -315,6 +339,9 @@ async fn unlock(State(s): State<Shared>, Json(b): Json<Passphrase>) -> R<Json<Va
 struct NewStory {
     title: String,
     passphrase: String,
+    /// What to make: a story or a movie (fixed for good).
+    #[serde(default)]
+    kind: Kind,
 }
 
 async fn create_story(State(s): State<Shared>, Json(b): Json<NewStory>) -> R<Json<StoryRef>> {
@@ -323,10 +350,13 @@ async fn create_story(State(s): State<Shared>, Json(b): Json<NewStory>) -> R<Jso
     }
     let inst = s.install.clone();
     let meta = serde_json::to_vec(&Meta { title: b.title }).expect("json");
+    let kind = b.kind;
     let story = tokio::task::spawn_blocking(move || inst.create_story(&b.passphrase, &meta))
         .await
         .map_err(|e| bad(e.to_string()))??;
-    Ok(Json(open_story(&s, story)?))
+    let r = open_story(&s, story)?;
+    engine(&s, &r.handle)?.make_kind(kind)?;
+    Ok(Json(StoryRef { kind, ..r }))
 }
 
 /// A new, empty story that starts with this one's setup (prompts, objects and their
@@ -460,7 +490,13 @@ struct Keep {
     hours: f64,
     #[serde(default)]
     depth: Option<usize>,
+    /// A movie: until it's done (`hours` is ignored).
+    #[serde(default)]
+    until_done: bool,
 }
+
+/// The longest a movie keeps being made with nobody there (a deadline, never forever).
+const UNTIL_DONE_HOURS: f64 = 48.0;
 
 async fn keep(
     State(s): State<Shared>,
@@ -472,11 +508,14 @@ async fn keep(
         .get_mut(&h)
         .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "story locked".into()))?;
     // A block of up to 12 hours (start another when it's up).
-    let hours = if b.hours.is_finite() {
+    let hours = if b.until_done {
+        UNTIL_DONE_HOURS
+    } else if b.hours.is_finite() {
         b.hours.clamp(0.0, 12.0)
     } else {
         0.0
     };
+    o.until_done = b.until_done;
     o.keep_until = (hours > 0.0).then(|| Instant::now() + Duration::from_secs_f64(hours * 3600.0));
     o.engine.set_depth(b.depth.unwrap_or(if hours > 0.0 {
         4
@@ -486,6 +525,21 @@ async fn keep(
     // The time is used: once everything near the reader is made, the story is filled
     // out wide and deep until it's up (it stopped after ~6 beats down one line before).
     o.engine.set_fill(hours > 0.0);
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Finished {
+    on: bool,
+}
+
+/// Mark the story finished (nothing new is written), or carry on writing it.
+async fn set_finished(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    Json(b): Json<Finished>,
+) -> R<Json<Value>> {
+    engine(&s, &h)?.set_finished(b.on)?;
     Ok(Json(json!({})))
 }
 
@@ -540,10 +594,14 @@ async fn story_info(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Va
         let o = &open[&h];
         (
             o.title.clone(),
-            o.keep_until
-                .map(|k| k.saturating_duration_since(Instant::now()).as_secs()),
+            (
+                o.keep_until
+                    .map(|k| k.saturating_duration_since(Instant::now()).as_secs()),
+                o.until_done,
+            ),
         )
     };
+    let (keep, until_done) = keep;
     Ok(Json(json!({
         "id": e.story().id(),
         "title": title,
@@ -551,7 +609,10 @@ async fn story_info(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Va
         "saves": e.saves(),
         "prefs": e.prefs(),
         "keep_secs": keep,
+        "keep_until_done": until_done && keep.is_some(),
         "started": e.with_graph(|g| g.root.is_some()),
+        "kind": e.kind(),
+        "finished": e.finished(),
     })))
 }
 
@@ -636,6 +697,43 @@ async fn make_voice(
 ) -> R<Json<Value>> {
     let v = engine(&s, &h)?.make_voice(&id, b.voice, &b.make, b.anchor)?;
     Ok(Json(json!({ "voice": v })))
+}
+
+async fn media_about(
+    State(s): State<Shared>,
+    Path((h, id)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    let a = engine(&s, &h)?.media_about(&id)?;
+    Ok(Json(json!(a)))
+}
+
+#[derive(Deserialize, Default)]
+struct RetryBody {
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+async fn retry_media(
+    State(s): State<Shared>,
+    Path((h, id)): Path<(String, String)>,
+    Json(b): Json<RetryBody>,
+) -> R<Json<Value>> {
+    engine(&s, &h)?.retry_media(&id, b.prompt)?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct PutBackBody {
+    take: usize,
+}
+
+async fn put_back_media(
+    State(s): State<Shared>,
+    Path((h, id)): Path<(String, String)>,
+    Json(b): Json<PutBackBody>,
+) -> R<Json<Value>> {
+    engine(&s, &h)?.put_back_media(&id, b.take)?;
+    Ok(Json(json!({})))
 }
 
 async fn put_object(
@@ -753,6 +851,9 @@ async fn generate_media(
     Ok(Json(json!({ "id": id })))
 }
 
+/// The most an open-ended byte range is answered with at once.
+const RANGE_PIECE: u64 = 2 << 20;
+
 /// Decrypted media, with byte ranges for video seeking.
 async fn media(
     State(s): State<Shared>,
@@ -768,7 +869,11 @@ async fn media(
         let (mut reader, mime) = e.media_reader(&id)?;
         let len = reader.len();
         let parsed = range.as_deref().and_then(|r| parse_range(r, len));
+        // An open-ended range ("bytes=0-", what a player asks first) gets a first piece,
+        // not the whole clip decrypted before a byte goes out: the player asks on.
+        let open = range.as_deref().is_some_and(|r| r.trim().ends_with('-'));
         let (status, start, end) = match parsed {
+            Some((a, b)) if open => (StatusCode::PARTIAL_CONTENT, a, b.min(a + RANGE_PIECE)),
             Some((a, b)) => (StatusCode::PARTIAL_CONTENT, a, b),
             None => (StatusCode::OK, 0, len),
         };
@@ -846,6 +951,14 @@ async fn play(State(s): State<Shared>, Path((h, p)): Path<(String, String)>) -> 
     Ok(Json(json!(e.play_view(&p)?)))
 }
 
+/// The whole plan of the movie the reader is in (null: none here yet).
+async fn plan_view(
+    State(s): State<Shared>,
+    Path((h, p)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    Ok(Json(json!({ "plan": engine(&s, &h)?.plan_view(&p)? })))
+}
+
 async fn delete_play(
     State(s): State<Shared>,
     Path((h, p)): Path<(String, String)>,
@@ -872,6 +985,104 @@ async fn advance(
         r = yarner_engine::Advance::Ended;
     }
     Ok(Json(json!({ "result": r, "view": e.play_view(&p)? })))
+}
+
+/// A listener's station.
+async fn radio_view(
+    State(s): State<Shared>,
+    Path((h, p)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    Ok(Json(json!(engine(&s, &h)?.radio_view(&p)?)))
+}
+
+#[derive(Deserialize)]
+struct NextBody {
+    #[serde(default)]
+    reaction: Option<yarner_engine::radio::Reaction>,
+}
+
+/// On to the next song (the one playing needs a reaction first).
+async fn radio_next(
+    State(s): State<Shared>,
+    Path((h, p)): Path<(String, String)>,
+    Json(b): Json<NextBody>,
+) -> R<Json<Value>> {
+    let e = engine(&s, &h)?;
+    let mut r = e.radio_next(&p, b.reaction)?;
+    // No generator: no new song can be made; the library is all there is.
+    if !s.generator && r == yarner_engine::Advance::Waiting {
+        r = yarner_engine::Advance::Ended;
+    }
+    Ok(Json(json!({ "result": r, "view": e.radio_view(&p)? })))
+}
+
+#[derive(Deserialize)]
+struct SongBody {
+    song: String,
+}
+
+/// Play a song from the library now.
+async fn radio_play(
+    State(s): State<Shared>,
+    Path((h, p)): Path<(String, String)>,
+    Json(b): Json<SongBody>,
+) -> R<Json<Value>> {
+    let e = engine(&s, &h)?;
+    e.radio_play(&p, &b.song)?;
+    Ok(Json(json!(e.radio_view(&p)?)))
+}
+
+#[derive(Deserialize)]
+struct RequestBody {
+    #[serde(default)]
+    text: String,
+    /// An uploaded recording (media id) the song takes its sound after.
+    #[serde(default)]
+    reference: Option<String>,
+}
+
+async fn radio_request(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    Json(b): Json<RequestBody>,
+) -> R<Json<Value>> {
+    if !s.generator {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no generator is connected to make songs".into(),
+        ));
+    }
+    let id = engine(&s, &h)?.request_song(&b.text, b.reference)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+#[derive(Deserialize)]
+struct ReactBody {
+    song: String,
+    reaction: yarner_engine::radio::Reaction,
+}
+
+async fn radio_react(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    Json(b): Json<ReactBody>,
+) -> R<Json<Value>> {
+    engine(&s, &h)?.react(&b.song, b.reaction)?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct DeleteSongs {
+    ids: Vec<String>,
+}
+
+async fn radio_delete(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    Json(b): Json<DeleteSongs>,
+) -> R<Json<Value>> {
+    let n = engine(&s, &h)?.delete_songs(&b.ids)?;
+    Ok(Json(json!({ "deleted": n })))
 }
 
 async fn back(State(s): State<Shared>, Path((h, p)): Path<(String, String)>) -> R<Json<Value>> {
@@ -936,6 +1147,32 @@ async fn rerun(
             .filter(|t| !t.trim().is_empty())
             .map(|t| (t, b.scope)),
     )?;
+    Ok(Json(json!(e.play_view(&p)?)))
+}
+
+#[derive(Deserialize)]
+struct DeleteBody {
+    /// The beat on screen too (else only what came after it).
+    #[serde(default)]
+    with_this: bool,
+}
+
+async fn delete_from(
+    State(s): State<Shared>,
+    Path((h, p)): Path<(String, String)>,
+    Json(b): Json<DeleteBody>,
+) -> R<Json<Value>> {
+    let e = engine(&s, &h)?;
+    e.delete_from(&p, b.with_this)?;
+    Ok(Json(json!(e.play_view(&p)?)))
+}
+
+async fn to_remaining(
+    State(s): State<Shared>,
+    Path((h, p)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    let e = engine(&s, &h)?;
+    e.to_remaining(&p)?;
     Ok(Json(json!(e.play_view(&p)?)))
 }
 
@@ -1081,6 +1318,54 @@ async fn export(
     h.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("attachment; filename=\"story.yarner\""),
+    );
+    Ok(res)
+}
+
+#[derive(Deserialize)]
+struct FilmQuery {
+    #[serde(default)]
+    play: Option<String>,
+}
+
+/// A movie as it stands (its clips along the way a playthrough is on).
+async fn film_view(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<FilmQuery>,
+) -> R<Json<Value>> {
+    Ok(Json(json!(engine(&s, &h)?.film_view(q.play.as_deref()))))
+}
+
+/// A movie's clips made so far, joined into one mp4 to save.
+async fn film_mp4(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<FilmQuery>,
+) -> R<Response> {
+    let e = engine(&s, &h)?;
+    let bytes = tokio::task::spawn_blocking(move || -> R<Vec<u8>> {
+        let clips = e.film_clips(q.play.as_deref())?;
+        if clips.is_empty() {
+            return Err(bad("no clips are made yet"));
+        }
+        let ins: Vec<crate::film::ClipIn> = clips
+            .iter()
+            .map(|(b, carried_on)| crate::film::ClipIn {
+                mp4: b.as_slice(),
+                carried_on: *carried_on,
+            })
+            .collect();
+        crate::film::join(&ins).map_err(bad)
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))??;
+    let mut res = Response::new(Body::from(bytes));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"movie.mp4\""),
     );
     Ok(res)
 }
@@ -1311,8 +1596,11 @@ pub async fn reaper(s: Shared) {
             // Time's up on "keep generating": back to making only what's near the reader
             // (even with a page still open somewhere).
             for o in open.values_mut() {
-                if o.keep_until.is_some_and(|k| now > k) {
+                // A movie made until it's done: done.
+                let done = o.until_done && o.keep_until.is_some() && o.engine.film_done();
+                if done || o.keep_until.is_some_and(|k| now > k) {
                     o.keep_until = None;
+                    o.until_done = false;
                     o.engine.set_fill(false);
                     o.engine.set_depth(s.engine_cfg.speculate_depth);
                 }

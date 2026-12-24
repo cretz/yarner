@@ -136,6 +136,29 @@ pub async fn run(engine: &Engine, play: &str, player: &Player) -> Report {
                     waited = true;
                     if t0.elapsed() > player.max_wait {
                         r.gave_up = true;
+                        // What the engine had in line at the start of the wait, and now.
+                        let mut now: Vec<String> = engine
+                            .queue()
+                            .await
+                            .into_iter()
+                            .map(|q| {
+                                format!(
+                                    "{}{:?}@{} {}",
+                                    if q.running { "*" } else { "" },
+                                    q.kind.unwrap_or(yarner_engine::backend::JobKind::Text),
+                                    q.priority,
+                                    q.what.unwrap_or_default()
+                                )
+                            })
+                            .collect();
+                        now.insert(0, "NOW:".into());
+                        running.extend(now);
+                        r.wait_log.push(WaitNote {
+                            beat: r.beats,
+                            after_choice: exit.is_some(),
+                            ms: t0.elapsed().as_millis(),
+                            running,
+                        });
                         return r;
                     }
                     let _ = tokio::time::timeout(Duration::from_millis(100), events.recv()).await;

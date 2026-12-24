@@ -14,7 +14,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::model::{Graph, Hop, MediaKind, MediaStatus, Resolver, STYLE_PROMPT, Show, state_at};
+use crate::model::{
+    Graph, Hop, MediaKind, MediaStatus, Resolver, STYLE_PROMPT, Show, now_of, sheet_dated,
+};
 
 /// One subject in view: a person, creature or thing that matters to the shot.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,6 +52,9 @@ pub struct Shot {
     pub timeline: Vec<Moment>,
     #[serde(default)]
     pub sound: String,
+    /// Changes to the state sheet, as the storyteller writes them.
+    #[serde(default)]
+    pub state: crate::model::Sheet,
 }
 
 /// One stretch of a video: its time ("0-2 s") and what happens in it.
@@ -64,43 +69,53 @@ pub struct Moment {
 /// Moments a video's timeline needs at least.
 const MOMENTS: usize = 3;
 
-/// The reply's schema (motion and sound only for a video).
+/// The reply's schema (motion and sound only for a video). Every string bounded, objects
+/// closed and compact JSON with no free whitespace, as the beat's own (2026-11-24 alpha:
+/// unbounded, about one shot in three ran on to the token limit, ~1100 tokens or ~65 s,
+/// and came back cut off; the second try usually worked). The bounds are a few times
+/// what a full shot uses (the examples' fields run 60 to 330 characters).
 pub fn schema(video: bool) -> Value {
-    let s = json!({"type": "string"});
+    let s = |max: u32| json!({"type": "string", "maxLength": max});
     let mut props = json!({
-        "camera": s,
+        "camera": s(300),
         "subjects": {
             "type": "array",
+            "maxItems": 6,
             "items": {
                 "type": "object",
                 "properties": {
-                    "who": s,
+                    "who": s(80),
                     "in_view": {"type": "string", "enum": ["whole", "most", "face", "part"]},
-                    "look": s,
-                    "doing": s,
+                    "look": s(600),
+                    "doing": s(500),
                 },
                 "required": ["who", "in_view", "look", "doing"],
             },
         },
-        "place": s,
-        "details": s,
-        "mood": s,
+        "place": s(700),
+        "details": s(500),
+        "mood": s(250),
+        "state": crate::contract::state_schema(),
     });
     let mut required = vec!["camera", "subjects", "place", "details", "mood"];
     if video {
-        props["motion"] = s.clone();
+        props["motion"] = s(400);
         props["timeline"] = json!({
             "type": "array",
+            "maxItems": 10,
             "items": {
                 "type": "object",
-                "properties": {"at": s, "what": s},
+                "properties": {"at": s(20), "what": s(400)},
                 "required": ["at", "what"],
             },
         });
-        props["sound"] = s.clone();
+        props["sound"] = s(400);
         required.extend(["motion", "timeline", "sound"]);
     }
-    json!({"type": "object", "properties": props, "required": required})
+    let mut v = json!({"type": "object", "properties": props, "required": required});
+    crate::contract::close_objects(&mut v);
+    v["x-guidance"] = crate::contract::compact();
+    v
 }
 
 pub fn parse(reply: &str) -> Result<Shot, String> {
@@ -326,21 +341,35 @@ pub fn turn(
             !n.is_empty() && said.contains(&n)
         })
         .collect();
-    let notes = state_at(graph, path);
-    if !in_view.is_empty() {
-        t.push_str("\n# WHO AND WHAT MAY BE IN VIEW (from the story; describe only what is actually in this shot)\n");
+    let sheet = sheet_dated(graph, path);
+    // Anyone the story made up along the way (not set up), named here, with a sheet entry.
+    let words: std::collections::HashSet<String> =
+        crate::model::name_words(&said).into_iter().collect();
+    let invented: Vec<&String> = sheet
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "player" | "story" | "notes"))
+        .filter(|k| {
+            !in_view
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case(k) || crate::model::same_name(&o.name, k))
+        })
+        .filter(|k| {
+            crate::model::name_words(k)
+                .iter()
+                .any(|w| words.contains(w))
+        })
+        .collect();
+    if !in_view.is_empty() || !invented.is_empty() {
+        t.push_str("\n# WHO AND WHAT MAY BE IN VIEW (from the story; describe only what is actually in this shot. \"Now\" is how they look at this point in the story: keep it exactly, unless this moment changes it)\n");
         for o in &in_view {
             t.push_str(&format!("- {}: {}\n", o.name, o.description.trim()));
-            let n = o.name.to_lowercase();
-            let now: Vec<String> = notes
-                .iter()
-                .filter(|(k, v)| k.to_lowercase().contains(&n) || v.to_lowercase().contains(&n))
-                .take(6)
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect();
+            let now = now_of(&sheet, &o.name);
             if !now.is_empty() {
                 t.push_str(&format!("  Now: {}\n", now.join("; ")));
             }
+        }
+        for k in invented {
+            t.push_str(&format!("- {k}\n  Now: {}\n", now_of(&sheet, k).join("; ")));
         }
     }
     // The last pictures on this path, for continuity (the place, the looks).
@@ -395,10 +424,11 @@ After some beats you are asked (a turn starting \"{HEADING}\") to write out the 
 
 Reply to that turn with only a JSON object:
 - \"camera\": the framing (close-up, medium or wide shot), the angle, and where things sit in the frame.
-- \"subjects\": each person, creature or thing that matters and is visible in this shot (only those; an empty list if no one is in it). The player (\"you\") is the camera, never a subject: if their hands or body show, say so in \"details\": {{\"who\": name, \"in_view\": how much of them is in view (\"whole\", \"most\", \"face\", or \"part\": only a hand, a back, a corner), \"look\": exactly how they look right now (build, age, face, hair, clothing and its colours, what they wear or carry, any visible state; for a thing its shape, size, material, colour and condition), \"doing\": first the body position (sitting, standing, kneeling, lying, walking, leaning on...), then the pose, expression, where they look, what they are doing with their hands, and where they are in the frame}}.
+- \"subjects\": each person, creature or thing that matters and is visible in this shot (only those; an empty list if no one is in it). The player (\"you\") is the camera, never a subject: if their hands or body show, say so in \"details\": {{\"who\": name, \"in_view\": how much of them is in view (\"whole\", \"most\", \"face\", or \"part\": only a hand, a back, a corner, or the inside or one piece of something, like a room of a house or the hold of a ship), \"look\": exactly how they look right now (build, age, face, hair, clothing and its colours, what they wear or carry, any visible state; for a thing its shape, size, material, colour and condition), \"doing\": first the body position (sitting, standing, kneeling, lying, walking, leaning on...), then the pose, expression, where they look, what they are doing with their hands, and where they are in the frame}}.
 - \"place\": where it is, the time of day, the light (its source, colour and direction), the weather, and the background in detail.
 - \"details\": anything else in view that matters to this moment.
 - \"mood\": the feeling and the colour palette.
+- \"state\" (optional): anything this shot shows that the state sheet doesn't have yet or has differently (what you made up for it, like clothes for the occasion), written as the storyteller writes the sheet.
 For a video, also:
 - \"motion\": the overall movement and what the camera does (still, pan, push in).
 - \"timeline\": the clip second by second, in order, covering all of it (the turn says how long it lasts): [{{\"at\": \"0-1 s\", \"what\": exactly what is seen and heard then}}, ...], at least three moments. Anyone speaking on screen: NAME says: \"their exact words\" in the moment they say them (from your lines).
@@ -418,6 +448,61 @@ const EXAMPLE_VIDEO: &str = r#"{"camera":"Medium shot at eye level, the baker on
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every string in `v` fits the schema `s` gives it, objects keep to their keys.
+    fn fits(v: &Value, s: &Value, at: &str) {
+        match v {
+            Value::String(t) => {
+                if let Some(max) = s["maxLength"].as_u64() {
+                    assert!(t.chars().count() as u64 <= max, "{at} is over {max}");
+                }
+                if let Some(e) = s["enum"].as_array() {
+                    assert!(e.contains(v), "{at}: {t} not allowed");
+                }
+            }
+            Value::Array(a) => {
+                if let Some(max) = s["maxItems"].as_u64() {
+                    assert!(a.len() as u64 <= max, "{at} has too many");
+                }
+                a.iter().for_each(|x| fits(x, &s["items"], at));
+            }
+            Value::Object(m) => {
+                for (k, x) in m {
+                    let p = &s["properties"][k];
+                    assert!(!p.is_null(), "{at}/{k} isn't in the schema");
+                    fits(x, p, &format!("{at}/{k}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_examples_fit_the_bounded_compact_schema() {
+        for (ex, video) in [(EXAMPLE_IMAGE, false), (EXAMPLE_VIDEO, true)] {
+            let s = schema(video);
+            assert_eq!(s["x-guidance"]["whitespace_flexible"], false);
+            assert_eq!(s["additionalProperties"], false);
+            fits(&serde_json::from_str(ex).unwrap(), &s, "");
+        }
+        // Every string has a bound: none can run on to the token limit.
+        fn bounded(s: &Value) {
+            match s {
+                Value::Object(m) => {
+                    if m.get("type") == Some(&json!("string")) && !m.contains_key("enum") {
+                        assert!(m.contains_key("maxLength"), "unbounded: {s}");
+                    }
+                    if m.get("type") == Some(&json!("array")) {
+                        assert!(m.contains_key("maxItems"), "unbounded: {s}");
+                    }
+                    m.values().for_each(bounded);
+                }
+                Value::Array(a) => a.iter().for_each(bounded),
+                _ => {}
+            }
+        }
+        bounded(&schema(true));
+    }
 
     #[test]
     fn a_thin_shot_names_its_gaps_and_a_full_one_has_none() {

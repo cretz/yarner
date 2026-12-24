@@ -4,3 +4,4 @@
 pub mod mock;
 pub mod playtest;
 pub mod png;
+pub mod video;

@@ -97,12 +97,13 @@ fn fingerprint(spec: &Spec) -> String {
         .hash(&mut h);
     spec.download.hash(&mut h);
     spec.vault_dir.hash(&mut h);
+    (&spec.text_ram, &spec.session_ram, spec.keep_text).hash(&mut h);
     CONFIG_VERSION.hash(&mut h);
     format!("{:016x}", h.finish())
 }
 
 /// Bump when the config yarner writes for it changes.
-const CONFIG_VERSION: u32 = 4;
+const CONFIG_VERSION: u32 = 5;
 
 async fn healthy(url: &str, token: &str, within: Duration) -> bool {
     let Ok(client) = thinfer_client::Client::builder(url)
@@ -239,6 +240,11 @@ pub struct Spec {
     /// The LoRA vault folder to use (another thinfer's, to share its adapters). None: its
     /// own, under `dir`.
     pub vault_dir: Option<PathBuf>,
+    /// RAM it may hold for the text model, and for stories' places in the text ("6G").
+    pub text_ram: String,
+    pub session_ram: String,
+    /// Hold the text model's RAM through pictures and videos too.
+    pub keep_text: bool,
 }
 
 fn free_port() -> anyhow::Result<u16> {
@@ -318,16 +324,18 @@ impl Managed {
                  artifact_dir = {}\n\
                  vault_dir = {}\n\
                  download_as_needed = {}\n\
+                 # The text model's share of RAM, page-locked (thinfer's own default is 16G).\n\
+                 text_ram_budget = \"{}\"\n\
                  # A story writes text all the time between pictures: keep the text\n\
-                 # model warm through them, host side included (tokenizer, pipelines,\n\
-                 # page-locked expert cache), for as long as its sessions live.\n\
+                 # model warm for as long as its sessions live.\n\
                  session_ttl_secs = 1800\n\
-                 # Each kept session state is ~100-400 MB of host RAM; thinfer's 4G\n\
-                 # default kept too few for a story filled out wide (2026-11-22 alpha:\n\
-                 # most background beats re-read 10-12k tokens).\n\
-                 session_ram_budget = \"8G\"\n\
+                 # Each kept session state is ~100-400 MB of host RAM; 4G keeps too few\n\
+                 # for a story filled out wide (2026-11-22 alpha: most background beats\n\
+                 # re-read 10-12k tokens).\n\
+                 session_ram_budget = \"{}\"\n\
                  warm_text_secs = 1800\n\
-                 keep_text_host = true\n\
+                 # Its host side (that page-locked RAM) through pictures and videos too.\n\
+                 keep_text_host = {}\n\
                  # The speech model is loaded per job (~3 s): kept warm, the text job\n\
                  # after it failed to load (thinfer 7857f42 sized the text model's\n\
                  # VRAM before freeing it; 2026-11-23 alpha, every voiced screen).\n\
@@ -335,6 +343,9 @@ impl Managed {
                 lit(&spec.dir.join("artifacts")),
                 lit(&vault),
                 spec.download,
+                spec.text_ram,
+                spec.session_ram,
+                spec.keep_text,
             ),
         )?;
         // A fresh log each start of yarner (restarts append to it).
@@ -593,6 +604,9 @@ mod tests {
             download: false,
             keep,
             vault_dir: None,
+            text_ram: "6G".into(),
+            session_ram: "4G".into(),
+            keep_text: false,
         }
     }
 

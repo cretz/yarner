@@ -344,3 +344,9 @@ export function bind(s: Signal<string>): Props {
     onInput: (e: Event) => s.set((e.target as HTMLInputElement).value),
   };
 }
+
+/** A duration for people: "48 s", "5 min 12 s". */
+export function took(secs: number): string {
+  const s = Math.max(0, Math.round(secs));
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ""}`;
+}

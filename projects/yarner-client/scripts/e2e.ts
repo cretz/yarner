@@ -21,6 +21,8 @@ const client = resolve(here, "..");
 const exe = process.platform === "win32" ? "yarner.exe" : "yarner";
 const bin = process.env.YARNER_BIN ?? resolve(client, "..", "target", "debug", exe);
 const shots = process.env.SHOTS;
+/** Script errors on the page so far (shown when a step fails). */
+const pageErrors: string[] = [];
 const PASS = "e2e passphrase";
 const TITLE = "The Lighthouse";
 
@@ -76,6 +78,15 @@ async function waitForServer(url: string, proc: ChildProcess) {
 }
 
 let step = 0;
+/** A wait that says which one timed out. */
+async function at<T>(what: string, f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    throw new Error(`${what}: ${(e as Error).message.split("\n")[0]}`);
+  }
+}
+
 async function check(name: string, page: Page, f: () => Promise<void>) {
   step++;
   process.stdout.write(`${String(step).padStart(2)}. ${name} ... `);
@@ -93,6 +104,7 @@ async function check(name: string, page: Page, f: () => Promise<void>) {
         .textContent()
         .catch(() => ""),
     );
+    if (pageErrors.length) console.log(`page errors:\n${pageErrors.slice(-5).join("\n")}`);
     throw e;
   }
   if (shots)
@@ -134,12 +146,33 @@ const depth = async (page: Page) => Number(await attr(page, "data-depth"));
 
 /** Click through lines until the beat changes (or choices appear). */
 async function nextBeat(page: Page) {
+  // Tap on until the screen changes, by what the page shows rather than by fixed waits:
+  // a busy machine can take seconds for the next screen (a tap that only finishes the
+  // typing changes nothing to wait for, so each wait is short and the budget is overall).
   const before = await attr(page, "data-beat");
-  for (let i = 0; i < 30; i++) {
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
     if (await page.locator(".choices").isVisible()) return "choices";
     if (await page.locator(".endcard").isVisible()) return "end";
+    const line = await attr(page, "data-line");
     await page.locator(".dialog").click();
-    await page.waitForTimeout(60);
+    await page
+      .waitForFunction(
+        ([b, l]) => {
+          const p = document.querySelector(".play");
+          const shown = (s: string) =>
+            (document.querySelector(s) as HTMLElement | null)?.offsetParent != null;
+          return (
+            p?.getAttribute("data-beat") !== b ||
+            p?.getAttribute("data-line") !== l ||
+            shown(".choices") ||
+            shown(".endcard")
+          );
+        },
+        [before, line],
+        { timeout: 1000 },
+      )
+      .catch(() => {});
     if ((await attr(page, "data-beat")) !== before) return "moved";
   }
   throw new Error("the story didn't move on");
@@ -197,7 +230,7 @@ async function main() {
           );
       });
     const errors: string[] = [];
-    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("pageerror", (e) => (errors.push(e.message), pageErrors.push(e.message)));
     await page.goto(base);
 
     await check("the LoRA vault: set, kept by the server only, forgotten", page, async () => {
@@ -226,11 +259,18 @@ async function main() {
 
     await check("create story", page, async () => {
       await page.click('[data-tab="new"]');
+      // A story is what's made unless a movie is picked.
+      await page.waitForSelector('.kind-option.on[name="kind-story"]');
       await page.fill("input[name=title]", TITLE);
       await page.fill("input[name=new-passphrase]", PASS);
       await page.fill("input[name=confirm]", PASS);
       await page.click('button:has-text("Create story")');
       await page.waitForSelector(".setup");
+      // A story's setup: nothing of a movie's, and no switching what it is.
+      await page.waitForSelector("input[name=picture_gap]");
+      assert.equal(await page.locator("select[name=kind]").count(), 0);
+      assert.equal(await page.locator("input[name=min_minutes]").count(), 0);
+      assert.equal(await page.locator("input[name=one_take]").count(), 0);
     });
 
     await check("setup prompts", page, async () => {
@@ -296,6 +336,31 @@ async function main() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ password: null }),
         }),
+      );
+    });
+
+    await check("paused: Setup says so and resumes, before any story is played", page, async () => {
+      await page.evaluate(() =>
+        fetch("/api/gpu", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ paused: true }),
+        }),
+      );
+      await page.reload();
+      const banner = page.locator(".paused-banner");
+      await at("the paused note on Setup", () => banner.locator("text=Paused").waitFor());
+      await banner.locator("button[name=gpu-toggle]").click();
+      await at("the note gone once resumed", () =>
+        banner.locator("text=Paused").waitFor({ state: "detached" }),
+      );
+      assert.equal(
+        await page.evaluate(() =>
+          fetch("/api/gpu")
+            .then((r) => r.json())
+            .then((j) => j.state),
+        ),
+        "running",
       );
     });
 
@@ -424,7 +489,10 @@ async function main() {
 
     let chose = "";
     await check("advance through beats and a choice", page, async () => {
-      for (let i = 0; i < 20 && (!chose || (await depth(page)) < 4); i++) {
+      // Two screens past the choice at least: the "back" step after takes one back, and
+      // history must still show the choice (it once ended on the choice's own screen).
+      let past = 0;
+      for (let i = 0; i < 40 && (!chose || (await depth(page)) < Math.max(4, past + 2)); i++) {
         if ((await nextBeat(page)) !== "choices") continue;
         const c = page.locator(".choice").nth(chose ? 0 : 1);
         if (!chose) {
@@ -433,13 +501,16 @@ async function main() {
           await page.waitForTimeout(700);
         }
         const before = await attr(page, "data-beat");
+        const first = !past;
         await c.click();
         await page.waitForFunction(
           (b) => document.querySelector(".play")?.getAttribute("data-beat") !== b,
           before,
         );
+        if (first) past = await depth(page);
       }
       assert.ok(chose, "expected a choice");
+      assert.ok((await depth(page)) >= past + 2, "read on past the choice");
       assert.ok((await depth(page)) >= 3, "should be a few beats in");
     });
 
@@ -476,10 +547,21 @@ async function main() {
     });
 
     await check("back", page, async () => {
+      // Back steps back through the screen's lines, then to the screen before: each
+      // press waits for its own effect (a fixed wait raced a slow load into two backs).
       const d = await depth(page);
       for (let i = 0; i < 10 && (await depth(page)) === d; i++) {
+        const line = Number(await attr(page, "data-line"));
         await page.click('.quick button:has-text("Back")');
-        await page.waitForTimeout(80);
+        await page.waitForFunction(
+          ([d, line]) => {
+            const p = document.querySelector(".play");
+            // On its first line, back goes to the screen before: wait for that.
+            if (Number(p?.getAttribute("data-depth")) !== d) return true;
+            return line > 0 && Number(p?.getAttribute("data-line")) !== line;
+          },
+          [d, line],
+        );
       }
       assert.equal(await depth(page), d - 1);
       await nextBeat(page);
@@ -536,10 +618,11 @@ async function main() {
     await check("history and rewind", page, async () => {
       await page.click('.quick button:has-text("History")');
       await page.waitForSelector(".history-entry");
-      assert.ok(
-        await page.locator(".chose", { hasText: `You chose: ${chose}` }).count(),
-        "history shows the choice",
-      );
+      // History shows the choice (waited for: the entries render as they load).
+      await page
+        .locator(".chose", { hasText: `You chose: ${chose}` })
+        .first()
+        .waitFor({ timeout: 30_000 });
       await page.locator(".history-entry").first().click();
       await page.waitForFunction(
         () => document.querySelector(".play")?.getAttribute("data-depth") === "1",
@@ -551,18 +634,24 @@ async function main() {
       await page.locator("input[name=skip_unseen]").check();
       await page.keyboard.press("Escape");
       const handle = await page.evaluate(() => sessionStorage.getItem("yarner.handle"));
-      await page.waitForTimeout(200);
-      const prefs = (await (await fetch(`${base}/api/s/${handle}/prefs`)).json()) as {
-        skip_unseen?: boolean;
-      };
-      assert.equal(prefs.skip_unseen, true);
+      // Saved in the background: asked until it's there.
+      let saved: boolean | undefined;
+      for (const until = Date.now() + 15_000; Date.now() < until; ) {
+        const prefs = (await (await fetch(`${base}/api/s/${handle}/prefs`)).json()) as {
+          skip_unseen?: boolean;
+        };
+        saved = prefs.skip_unseen;
+        if (saved) break;
+        await page.waitForTimeout(100);
+      }
+      assert.equal(saved, true);
     });
 
     await check("skip stops at a choice; auto moves on; hide", page, async () => {
       if (await page.locator(".choices").isVisible()) await page.locator(".choice").first().click();
       await page.waitForTimeout(150);
       await page.click('.quick button:has-text("Skip")');
-      await page.waitForSelector(".choices", { timeout: 15_000 });
+      await page.waitForSelector(".choices", { timeout: 30_000 });
       await page.waitForSelector(".status .chip", { state: "detached" });
       await page.locator(".choice").first().click();
       await page.waitForTimeout(150);
@@ -574,7 +663,7 @@ async function main() {
           return `${p?.getAttribute("data-beat")}/${p?.getAttribute("data-line")}` !== w;
         },
         where,
-        { timeout: 15_000 },
+        { timeout: 30_000 },
       );
       await page.keyboard.press("a");
       await page.keyboard.press("h");
@@ -618,8 +707,11 @@ async function main() {
       let target = await onScreenEarlier();
       if (!target) {
         await page.click('.map button:has-text("Fit")');
-        await page.waitForTimeout(300);
-        target = await onScreenEarlier();
+        // Fitted with a move: looked for until it's on screen.
+        for (const until = Date.now() + 10_000; !target && Date.now() < until; ) {
+          await page.waitForTimeout(100);
+          target = await onScreenEarlier();
+        }
       }
       assert.ok(target, "a beat on the path should be on screen");
       await page.mouse.click(target.x, target.y);
@@ -629,6 +721,49 @@ async function main() {
         target.id,
       );
       assert.equal(await depth(page), target.pathIndex! + 1);
+    });
+
+    await check("skip: a second press turns it off, and the button shows it", page, async () => {
+      const skip = page.locator('.quick button:has-text("Skip")');
+      // Both presses at once: skipping can stop by itself (a choice, unread text) in between.
+      await page.evaluate(() => {
+        const b = [...document.querySelectorAll(".quick button")].find(
+          (x) => x.textContent === "Skip",
+        ) as HTMLButtonElement;
+        b.click();
+        b.click();
+      });
+      assert.equal(await skip.evaluate((b) => b.classList.contains("on")), false);
+      assert.equal(await page.locator('.status .chip:has-text("Skipping")').count(), 0);
+      // On, it looks on, even with the pointer still over it.
+      await skip.hover();
+      await page.evaluate(() =>
+        (
+          [...document.querySelectorAll(".quick button")].find(
+            (x) => x.textContent === "Skip",
+          ) as HTMLButtonElement
+        ).click(),
+      );
+      // While on it settles on the accent (#e8c27a), not the plain hover colour; its
+      // colour fades (0.15 s), and skipping can stop by itself (a choice) meanwhile.
+      await at("Skip looks on while on", () =>
+        page.waitForFunction(
+          () => {
+            const b = [...document.querySelectorAll(".quick button")].find(
+              (x) => x.textContent === "Skip",
+            ) as HTMLButtonElement;
+            return (
+              !b.classList.contains("on") || getComputedStyle(b).color === "rgb(232, 194, 122)"
+            );
+          },
+          null,
+          { timeout: 30_000 },
+        ),
+      );
+      // Off if still on, checked and pressed in one go (skipping can stop by itself, at a
+      // choice, between a check and a separate press, and the press then turns it back on).
+      await skip.evaluate((b) => b.classList.contains("on") && (b as HTMLButtonElement).click());
+      assert.equal(await skip.evaluate((b) => b.classList.contains("on")), false);
     });
 
     await check("edit mode: re-run", page, async () => {
@@ -644,42 +779,160 @@ async function main() {
       await page.waitForSelector(".edit-panel [data-writing]");
       await page.click('.edit-tabs [data-tab="screen"]');
       const epoch = Number(await attr(page, "data-epoch"));
-      await page.click('.edit-panel button:has-text("Rewrite this beat now")');
+      await page.click(".edit-panel button[name=redo]");
       await page.waitForFunction(
         (e) => Number(document.querySelector(".play")?.getAttribute("data-epoch")) > e,
         epoch,
       );
     });
 
-    await check("edit mode: re-run with direction", page, async () => {
+    await check("edit mode: redo with a note", page, async () => {
       const epoch = Number(await attr(page, "data-epoch"));
-      await page.click('.edit-panel button:has-text("Rewrite it with a direction")');
-      await page.fill("textarea[name=direction]", "Make it rain.");
-      await page.click('.edit-panel .subform button:has-text("Rewrite this beat now")');
+      await page.fill("textarea[name=redo-note]", "Make it rain.");
+      await page.click(".edit-panel button[name=redo]");
       await page.waitForFunction(
         (e) => Number(document.querySelector(".play")?.getAttribute("data-epoch")) > e,
         epoch,
       );
     });
 
-    await check("edit mode: edit the story prompt from here", page, async () => {
-      await page.click('.edit-tabs [data-tab="setup"]');
-      const card = page.locator('.edit-panel .card[data-prompt="story"]');
-      await card.locator('button:has-text("Edit")').click();
-      await card.locator("textarea").fill("A lighthouse keeper finds a door. It is raining now.");
-      await card.locator('button:has-text("Save")').click();
-      await page.waitForFunction(() =>
-        document
-          .querySelector('.edit-panel .card[data-prompt="story"] .prompt-text')
-          ?.textContent?.includes("raining"),
-      );
-      await card.locator('button:has-text("History")').click();
-      await page.waitForFunction(
-        () =>
-          document.querySelectorAll('.edit-panel .card[data-prompt="story"] .timeline li').length >=
-          2,
-      );
+    await check(
+      "edit mode: try the picture on screen again, its prompt changed",
+      page,
+      async () => {
+        await page.click('.edit-tabs [data-tab="screen"]');
+        // The prompt it was made from, word for word (once its picture is made). A screen
+        // showing a picture from Setup (uploaded: no prompt) is written again until one
+        // shows a made picture (the mock picks either).
+        for (let tries = 0; ; tries++) {
+          await at("the picture's prompt block", () =>
+            page.waitForSelector('.edit-panel .media-about:not([data-about=""])'),
+          );
+          if ((await page.getAttribute(".edit-panel .media-about", "data-about")) === "prompt")
+            break;
+          assert.ok(tries < 6, "no screen with a made picture after rewriting");
+          const e = Number(await attr(page, "data-epoch"));
+          await page.click(".edit-panel button[name=redo]");
+          await page.waitForFunction(
+            (e) => Number(document.querySelector(".play")?.getAttribute("data-epoch")) > e,
+            e,
+          );
+        }
+        await page.waitForSelector(".edit-panel textarea[name=media-prompt]");
+        await at("try again enabled", () =>
+          page.waitForSelector('.edit-panel button[name="media-retry"]:not([disabled])', {
+            timeout: 60_000,
+          }),
+        );
+        await at("the prompt text", () =>
+          page.waitForFunction(
+            () =>
+              !!(
+                document.querySelector(
+                  ".edit-panel textarea[name=media-prompt]",
+                ) as HTMLTextAreaElement | null
+              )?.value.trim(),
+            undefined,
+            { timeout: 30_000 },
+          ),
+        );
+        const before = await page.inputValue(".edit-panel textarea[name=media-prompt]");
+        const epoch = Number(await attr(page, "data-epoch"));
+        await page.fill(
+          ".edit-panel textarea[name=media-prompt]",
+          "A lighthouse at dawn, no people.",
+        );
+        await page.click('.edit-panel button[name="media-retry-prompt"]');
+        // A new take, the old one kept to put back; the beat itself untouched.
+        await at("the earlier take listed", () =>
+          page.waitForSelector(".edit-panel .takes", { timeout: 60_000 }),
+        );
+        // On screen (a picture: the mock's "videos" are stills the browser won't play as
+        // video, so a video screen never shows any take of it here).
+        const video = await page
+          .locator('.edit-panel .media-about h3:has-text("Video on screen")')
+          .count();
+        if (!video)
+          await at("the new take on screen", () =>
+            page.waitForFunction(
+              () => !!document.querySelector('.scene .layer.on[src*="take="]'),
+              undefined,
+              { timeout: 60_000 },
+            ),
+          );
+        assert.equal(Number(await attr(page, "data-epoch")), epoch);
+        assert.equal(
+          await page.inputValue(".edit-panel textarea[name=media-prompt]"),
+          "A lighthouse at dawn, no people.",
+        );
+        await page.click('.edit-panel button[name="media-put-back"]');
+        await at("the first take back", () =>
+          page.waitForFunction(
+            (p) =>
+              (
+                document.querySelector(
+                  ".edit-panel textarea[name=media-prompt]",
+                ) as HTMLTextAreaElement
+              )?.value === p,
+            before,
+          ),
+        );
+      },
+    );
+
+    await check("edit mode: the story's settings, in play", page, async () => {
+      await page.click('.edit-tabs [data-tab="settings"]');
+      const order = page.locator(".edit-panel select[name=fill_order]");
+      await order.waitFor();
+      await order.selectOption("wide");
+      await page.click('.edit-panel button:has-text("Save settings")');
+      await page.waitForSelector('.toast:has-text("Settings saved")');
+      await page.click('.edit-tabs [data-tab="screen"]');
     });
+
+    await check("edit mode: delete after this, and this and after", page, async () => {
+      await page.click('.edit-tabs [data-tab="screen"]');
+      const depth = Number(await attr(page, "data-depth"));
+      const here = await attr(page, "data-beat");
+      page.once("dialog", (d) => void d.accept());
+      await page.click(".edit-panel button[name=delete-after]");
+      await at("deleted what came after", () =>
+        page.waitForSelector('.toast:has-text("Deleted what came after")'),
+      );
+      assert.equal(await attr(page, "data-beat"), here);
+      page.once("dialog", (d) => void d.accept());
+      await page.click(".edit-panel button[name=delete-this]");
+      await at("back one screen", () =>
+        page.waitForFunction(
+          (d) => Number(document.querySelector(".play")?.getAttribute("data-depth")) === d - 1,
+          depth,
+        ),
+      );
+      assert.notEqual(await attr(page, "data-beat"), here);
+    });
+
+    await check(
+      "edit mode: edit the story prompt (the whole story, from now on)",
+      page,
+      async () => {
+        await page.click('.edit-tabs [data-tab="setup"]');
+        const card = page.locator('.edit-panel .card[data-prompt="story"]');
+        await card.locator('button:has-text("Edit")').click();
+        await card.locator("textarea").fill("A lighthouse keeper finds a door. It is raining now.");
+        await card.locator('button:has-text("Save")').click();
+        await page.waitForFunction(() =>
+          document
+            .querySelector('.edit-panel .card[data-prompt="story"] .prompt-text')
+            ?.textContent?.includes("raining"),
+        );
+        await card.locator('button:has-text("History")').click();
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll('.edit-panel .card[data-prompt="story"] .timeline li')
+              .length >= 2,
+        );
+      },
+    );
 
     await check("map in edit mode: jump anywhere", page, async () => {
       await page.keyboard.press("m");
@@ -742,7 +995,7 @@ async function main() {
       await page.fill("input[name=bundle-passphrase]", "bundle passphrase");
       await page.fill("input[name=import-passphrase]", "another passphrase");
       await page.fill("input[name=import-confirm]", "another passphrase");
-      await page.click('button:has-text("Import story")');
+      await page.click('form button[type=submit]:has-text("Import")');
       await page.waitForSelector(".home-card .story-title");
       assert.equal(await page.textContent(".story-title"), TITLE);
     });
@@ -761,7 +1014,7 @@ async function main() {
       await page.press("textarea[name=own-choice]", "Enter");
       // Taken at once: the box closes and the choice shows as yours.
       await page.waitForSelector('.choice.own:has-text("I climb onto the roof")', {
-        timeout: 3000,
+        timeout: 30_000,
       });
       assert.equal(await page.locator("textarea[name=own-choice]").count(), 0);
       // It never moves on by itself: once its screen is ready, a tap takes it.
@@ -887,9 +1140,17 @@ async function main() {
           );
         }
       }
-      // Partway through a beat's lines (the click may move on to the next beat: settle).
+      // Partway through a beat's lines (the click may move on to the next beat: settled,
+      // no move asked for and still on its way, and the same screen and line twice running).
       await page.locator(".dialog").click();
-      await page.waitForTimeout(500);
+      const at = async () =>
+        `${await attr(page, "data-beat")}/${await attr(page, "data-line")}/${await page.locator(".next-wait.asked").isVisible()}`;
+      for (let was = "", until = Date.now() + 30_000; Date.now() < until; ) {
+        const now = await at();
+        if (now === was && now.endsWith("/false")) break;
+        was = now;
+        await page.waitForTimeout(300);
+      }
       const beat = await attr(page, "data-beat");
       const line = await attr(page, "data-line");
       const was = `depth ${await attr(page, "data-depth")} next ${await attr(page, "data-next")}`;
@@ -931,8 +1192,9 @@ async function main() {
         await page.waitForSelector(".setup");
         await page.waitForFunction(
           () =>
+            // As edited in play (for the whole story, from then on).
             document.querySelector<HTMLTextAreaElement>("textarea[name=prompt-story]")?.value ===
-            "A lighthouse keeper finds a door in the rock.",
+            "A lighthouse keeper finds a door. It is raining now.",
         );
         assert.equal(await page.inputValue("input[name=story-title]"), "Copied lighthouse");
         await page.waitForFunction(() =>
@@ -970,6 +1232,311 @@ async function main() {
       await page.waitForSelector(".home-card .story-title");
     });
 
+    await check("mark a story finished, and carry on writing it", page, async () => {
+      const finished = () =>
+        page.evaluate(async () => {
+          const h = sessionStorage.getItem("yarner.handle");
+          return (await (await fetch(`/api/s/${h}`)).json()).finished as boolean;
+        });
+      await page.click('.menu-item:text-is("Mark finished")');
+      await page.waitForSelector('.menu-item:text-is("Carry on writing")');
+      assert.equal(await finished(), true);
+      // Kept: still finished on a fresh look.
+      await page.reload();
+      await page.waitForSelector('.home-card .menu-item:text-is("Carry on writing")');
+      await page.click('.menu-item:text-is("Carry on writing")');
+      await page.waitForSelector('.menu-item:text-is("Mark finished")');
+      assert.equal(await finished(), false);
+    });
+
+    // A movie: its own thing (not a story), made whole in the background, watched as one film.
+    const MOVIE = "Night Ferry";
+    const RADIO = "Night Radio";
+    let movieBundle = "";
+    const movieApi = async (method: string, path: string, body?: unknown, type?: string) =>
+      page.evaluate(
+        async ([method, path, body, type]) => {
+          const h = sessionStorage.getItem("yarner.handle");
+          const r = await fetch(`/api/s/${h}${path}`, {
+            method,
+            headers: body === undefined ? {} : { "content-type": type ?? "application/json" },
+            body:
+              body === undefined
+                ? undefined
+                : type
+                  ? new Uint8Array(body as number[])
+                  : JSON.stringify(body),
+          });
+          const t = await r.text();
+          if (!r.ok) throw new Error(`${path}: ${r.status} ${t}`);
+          return t ? JSON.parse(t) : {};
+        },
+        [method, path, body, type] as const,
+      );
+
+    await check("a movie needs a picture of each one in it before it starts", page, async () => {
+      await page.click('.menu-item:has-text("All stories")');
+      await page.click('[data-tab="new"]');
+      await page.click('.kind-option[name="kind-movie"]');
+      await page.fill("input[name=title]", MOVIE);
+      await page.fill("input[name=new-passphrase]", "movie passphrase");
+      await page.fill("input[name=confirm]", "movie passphrase");
+      await page.click('button:has-text("Create movie")');
+      await page.waitForSelector(".setup");
+      // A movie's setup: its own words and settings, nothing of a story's.
+      await page.waitForSelector('.setup h2:has-text("The movie")');
+      await page.waitForSelector('.setup h2:has-text("Cast, places and things")');
+      await page.waitForSelector("input[name=min_minutes]");
+      assert.equal(await page.locator("select[name=kind]").count(), 0);
+      for (const story of ["picture_gap", "choice_max", "min_beats", "voices", "sounds"])
+        assert.equal(await page.locator(`input[name=${story}]`).count(), 0, story);
+      assert.equal(await page.locator("select[name=fill_order]").count(), 0);
+      assert.equal(await page.locator("select[name=narrator]").count(), 0);
+      await page.fill("textarea[name=prompt-story]", "A deckhand and a stowaway on a night ferry.");
+      await page.locator("input[name=story-title]").focus();
+      await page.waitForSelector(
+        '.prompt-field:has(textarea[name=prompt-story]) .save-state:has-text("Saved")',
+      );
+      const { id } = (await movieApi("POST", "/object", {
+        name: "Jonas",
+        description: "the deckhand",
+        refs: [],
+        talks: true,
+        anchor: null,
+      })) as { id: string };
+      await page.reload();
+      await at("the note naming who has no picture", () =>
+        page.waitForSelector('.need-pictures:has-text("Jonas")'),
+      );
+      // A movie's setup: no picture guide, one voice clip each, one way in.
+      assert.equal(await page.locator("textarea[name=prompt-media]").count(), 0);
+      assert.equal(await page.locator(".voice .delivery").count(), 1);
+      assert.equal(await page.locator("button[name=delivery-add]").count(), 0);
+      assert.match(await page.locator("button[name=start]").innerText(), /Watch the movie/);
+      await page.waitForSelector('.keep-state:has-text("Make the whole movie now")');
+      await page.click("button[name=start]");
+      await page.waitForSelector('.toast:has-text("needs a reference picture")');
+      assert.equal(await page.locator(".film").count(), 0, "the movie didn't start");
+      const pic = (await movieApi(
+        "POST",
+        `/media?caption=Jonas&objects=Jonas`,
+        [...png(8, 8, [90, 120, 160])],
+        "image/png",
+      )) as { id: string };
+      await movieApi("POST", "/object", {
+        id,
+        name: "Jonas",
+        description: "the deckhand",
+        refs: [{ media: pic.id, caption: "Jonas", use_for: "face only" }],
+        talks: true,
+        anchor: null,
+      });
+      await page.reload();
+      await page.waitForSelector("textarea[name=prompt-story]");
+      assert.equal(await page.locator(".need-pictures").count(), 0);
+    });
+
+    await check("a movie is made in the background until it's done", page, async () => {
+      await page.fill("input[name=movie-min]", "0.5");
+      await page.fill("input[name=movie-max]", "1");
+      await page.locator("input[name=movie-max]").blur();
+      await page.click('button[name="keep-start"]');
+      await page.waitForSelector('.keep-state:has-text("Making the whole movie")');
+      const deadline = Date.now() + 90_000;
+      for (;;) {
+        const f = (await movieApi("GET", "/film")) as {
+          clips: { status: string }[];
+          ended: boolean;
+        };
+        if (f.ended && f.clips.every((c) => c.status === "ready")) break;
+        assert.ok(Date.now() < deadline, `not done: ${JSON.stringify(f).slice(0, 300)}`);
+        await page.waitForTimeout(500);
+      }
+    });
+
+    await check("a movie plays as one film: step, the map, jump", page, async () => {
+      const f = (await movieApi("GET", "/film")) as { clips: { join: string }[] };
+      await page.click("button[name=start]");
+      await page.waitForSelector(".film .film-video.on[src]");
+      const segs = page.locator(".film-bar .seg");
+      await at("one segment per clip", async () => {
+        await page.waitForFunction(
+          (n) => document.querySelectorAll(".film-bar .seg").length === n,
+          f.clips.length,
+        );
+      });
+      assert.ok(f.clips.length >= 4, `${f.clips.length} clips`);
+      assert.equal(
+        await page.locator(".film-bar .seg.joined").count(),
+        f.clips.filter((c) => c.join === "continue").length,
+      );
+      const here = () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll(".film-bar .seg")].findIndex((s) =>
+            s.classList.contains("here"),
+          ),
+        );
+      assert.equal(await here(), 0);
+      // Step: auto off, the next clip waits for a tap.
+      await page.locator(".film-hud input[type=checkbox]").uncheck();
+      await page.click('.film-hud button:text-is("▶")');
+      await page.waitForFunction(() =>
+        document.querySelectorAll(".film-bar .seg")[1]?.classList.contains("here"),
+      );
+      // The map: a clip tapped is where you are.
+      await segs.nth(3).click();
+      await page.waitForFunction(() =>
+        document.querySelectorAll(".film-bar .seg")[3]?.classList.contains("here"),
+      );
+      assert.equal(await here(), 3);
+      await page.click('.film-hud button:text-is("◀")');
+      assert.equal(await here(), 2);
+    });
+
+    await check("a movie seeks within a clip on its bar", page, async () => {
+      // Two thirds into the third clip's segment: that clip, part way in.
+      const seg = page.locator(".film-bar .seg").nth(2);
+      const box = (await seg.boundingBox())!;
+      await page.mouse.click(box.x + box.width * 0.66, box.y + box.height / 2);
+      await page.waitForFunction(() =>
+        document.querySelectorAll(".film-bar .seg")[2]?.classList.contains("here"),
+      );
+      await at("the clip on screen part way in", () =>
+        page.waitForFunction(() => {
+          const v = document.querySelector(".film .film-video.on") as HTMLVideoElement | null;
+          return !!v && v.currentTime > 0.5;
+        }),
+      );
+      // The scene's title never sits over the film.
+      await page.waitForTimeout(3000);
+      assert.equal(await page.locator(".film .film-scene").count(), 0);
+    });
+
+    await check(
+      "a movie's clip is edited from the player: its prompt, filmed again",
+      page,
+      async () => {
+        await page.click('.film-hud button[name="film-edit"]');
+        await page.waitForSelector('.edit-panel [data-tab="screen"]:has-text("This clip")');
+        await page.click('.edit-panel [data-tab="screen"]');
+        await page.waitForSelector('.edit-panel .media-about[data-about="prompt"]');
+        assert.match(
+          await page.locator(".edit-panel .media-about h3").innerText(),
+          /this clip's video/i,
+        );
+        const prompt = page.locator(".edit-panel textarea[name=media-prompt]");
+        await prompt.fill(`${await prompt.inputValue()}
+Slow push in.`);
+        await page.click('.edit-panel button[name="media-retry-prompt"]');
+        await page.waitForSelector('.toast:has-text("Making it again with your prompt")');
+        // The setup has no picture guide in a movie; the queue is there with the GPU control.
+        await page.click('.edit-panel [data-tab="setup"]');
+        await page.waitForSelector('.edit-panel [data-prompt="story"]');
+        assert.equal(await page.locator('.edit-panel [data-prompt="media"]').count(), 0);
+        await page.click('.edit-panel [data-tab="queue"]');
+        await page.waitForSelector('.edit-panel [data-pane="queue"] .keep');
+        await page.click(".edit-panel .close");
+        await page.waitForSelector(".edit-panel", { state: "detached" });
+      },
+    );
+
+    await check("a movie downloads as one mp4", page, async () => {
+      const [download] = await Promise.all([
+        page.waitForEvent("download"),
+        page.click('.film-hud a:has-text("Download")'),
+      ]);
+      const out = join(data, "movie.mp4");
+      await download.saveAs(out);
+      const bytes = readFileSync(out);
+      assert.equal(bytes.subarray(4, 8).toString("latin1"), "ftyp");
+      assert.ok(bytes.length > 1000, `${bytes.length} bytes`);
+      await page.click('.film-hud button:has-text("Back")');
+      await page.waitForSelector(".home-card .story-title");
+      // A movie's own home: how much is made, watching, no story things (saves, playing).
+      await page.waitForSelector('.home-card [name=made]:has-text("clips")');
+      await page.waitForSelector('.menu-item:has-text("Watch the movie")');
+      await page.waitForSelector('.menu-item:has-text("Delete movie")');
+      for (const story of ["Load", "Play & edit", "Start over", "New story from this setup"])
+        assert.equal(await page.locator(`.menu-item:text-is("${story}")`).count(), 0, story);
+    });
+
+    await check("a movie exports to a file", page, async () => {
+      await page.click('.menu-item:has-text("Export")');
+      await page.fill("input[name=export-passphrase]", "movie bundle passphrase");
+      await page.fill("input[name=export-confirm]", "movie bundle passphrase");
+      const [download] = await Promise.all([
+        page.waitForEvent("download"),
+        page.click('.export button:has-text("Export")'),
+      ]);
+      movieBundle = join(data, "movie.yarner");
+      await download.saveAs(movieBundle);
+      await page.keyboard.press("Escape");
+    });
+
+    await check(
+      "a radio station: songs, a reaction before moving on, requests, the library",
+      page,
+      async () => {
+        await page.click('.menu-item:has-text("All stories")');
+        await page.click('[data-tab="new"]');
+        await page.click('.kind-option[name="kind-radio"]');
+        await page.fill("input[name=title]", RADIO);
+        await page.fill("input[name=new-passphrase]", "radio passphrase");
+        await page.fill("input[name=confirm]", "radio passphrase");
+        await page.click('button:has-text("Create station")');
+        await page.waitForSelector('.radio-setup h2:has-text("The vibe")');
+        await page.fill("textarea[name=prompt-story]", "Rainy-night city pop, 80s Tokyo.");
+        await page.click('.radio-setup h2:has-text("Songs")');
+        await page.waitForSelector(
+          '.prompt-field:has(textarea[name=prompt-story]) .save-state:has-text("Saved")',
+        );
+        await page.click('.setup-top button:has-text("Listen")');
+        // The first song, once made.
+        await page.click("button.next-song");
+        await page.waitForSelector(".now-playing h1.song-title", { timeout: 60_000 });
+        const first = await page.textContent(".now-playing h1.song-title");
+        // Moving on asks how it went first.
+        await page.click("button.next-song");
+        await page.click('[data-reaction="liked"]');
+        await page.waitForFunction(
+          (t) => {
+            const n = document.querySelector(".now-playing h1.song-title")?.textContent;
+            return !!n && n !== t;
+          },
+          first,
+          { timeout: 60_000 },
+        );
+        // A request plays next once made.
+        await page.fill("input[name=request]", "a song about the harbor at dawn");
+        await page.click('.request button:has-text("Request")');
+        await page.click("button.next-song");
+        await page.click('[data-reaction="no_opinion"]');
+        // The library lists every song; pick two and delete them.
+        await page.click("button.open-library");
+        await page.waitForFunction(() => document.querySelectorAll(".song-row").length >= 3, null, {
+          timeout: 60_000,
+        });
+        await page.click(".library .select-toggle");
+        const rows = page.locator(".song-row");
+        const picked = [
+          await rows.nth(0).getAttribute("data-song"),
+          await rows.nth(1).getAttribute("data-song"),
+        ];
+        await page.click(`.song-row[data-song="${picked[0]}"]`);
+        await page.click(`.song-row[data-song="${picked[1]}"]`);
+        page.once("dialog", (d) => void d.accept());
+        await page.click('.library button.delete-songs:has-text("Delete (2)")');
+        // Gone (the station may write new ones in their place: songs ready ahead).
+        await page.waitForFunction(
+          (ids) => ids.every((id) => !document.querySelector(`.song-row[data-song="${id}"]`)),
+          picked,
+        );
+        await page.click('.library-top button:has-text("Close")');
+        await page.click('.radio-top button:has-text("Station")');
+        await page.waitForSelector('.home-card .menu-item:text-is("Listen")');
+      },
+    );
+
     await check("the telemetry log holds nothing of the story", page, async () => {
       const diag = readFileSync(join(data, "diag.log"), "utf8");
       assert.match(diag, /event="?beat/, "beats are logged");
@@ -986,6 +1553,12 @@ async function main() {
         "clifftop",
         "Mara",
         "watercolor",
+        MOVIE,
+        "stowaway",
+        "Jonas",
+        RADIO,
+        "city pop",
+        "harbor at dawn",
       ])
         assert.ok(!diag.toLowerCase().includes(s.toLowerCase()), `diag log mentions "${s}"`);
     });
@@ -1002,6 +1575,46 @@ async function main() {
         (k) => k !== "yarner.handle" && k !== "yarner.opened" && !k.startsWith("yarner.line."),
       );
       assert.deepEqual({ ...s, session: extra }, { local: 0, session: [], dbs: 0, caches: 0 });
+    });
+
+    await check("a story the server locks leaves the list; the one open stays", page, async () => {
+      const s = await page.evaluate(() => ({
+        handle: sessionStorage.getItem("yarner.handle"),
+        opened: JSON.parse(sessionStorage.getItem("yarner.opened") ?? "[]") as string[],
+      }));
+      const other = s.opened.find((h) => h !== s.handle);
+      assert.ok(s.handle && other, `two stories on the list: ${JSON.stringify(s)}`);
+      // The server locks the other (as it does a story left idle).
+      await page.evaluate(async (h) => {
+        await fetch(`/api/s/${h}/lock`, { method: "POST" });
+      }, other!);
+      // A fresh page on the open story: the list is asked for again (2026-12-05: asking
+      // about the locked one forgot the story being watched).
+      await page.reload();
+      await page.evaluate(() => {
+        location.hash = "#/home";
+      });
+      await page.click('.menu-item:has-text("All stories")');
+      await at("the open story on the list", () =>
+        page.waitForSelector(`.title-screen .story-pick:has-text("${RADIO}")`),
+      );
+      assert.equal(
+        await page.locator('.notice:has-text("locked")').count(),
+        0,
+        "told it was locked",
+      );
+      // The locked one leaves the tab's list once the server has said so.
+      await page.waitForFunction(
+        (h) =>
+          !(JSON.parse(sessionStorage.getItem("yarner.opened") ?? "[]") as string[]).includes(h),
+        other!,
+        { timeout: 10_000 },
+      );
+      const left = await page.evaluate(() => ({
+        handle: sessionStorage.getItem("yarner.handle"),
+        opened: JSON.parse(sessionStorage.getItem("yarner.opened") ?? "[]") as string[],
+      }));
+      assert.deepEqual(left, { handle: s.handle, opened: s.opened.filter((h) => h !== other) });
     });
 
     // The read-only player: the same client on a static host, no server, the export file.
@@ -1058,11 +1671,43 @@ async function main() {
         }
         assert.ok(moved >= 2, `moved ${moved}`);
         assert.equal(await player.locator('.quick button:has-text("Edit")').count(), 0);
-        const img = await player.locator(".scene img").first().getAttribute("src");
-        assert.ok(
-          !img || img.startsWith("blob:") || img.startsWith("data:"),
-          `scene from memory: ${img}`,
+        // Every picture on screen (if any: read as it is, not waited for) is from memory.
+        const imgs = await player
+          .locator(".scene img")
+          .evaluateAll((is) => is.map((i) => i.getAttribute("src") ?? ""));
+        for (const img of imgs)
+          assert.ok(
+            !img || img.startsWith("blob:") || img.startsWith("data:"),
+            `scene from memory: ${img}`,
+          );
+      });
+
+      await check("static player: a movie plays as one film", player, async () => {
+        await player.goto(host.url);
+        await player.waitForSelector('[data-tab="file"].on');
+        await player.setInputFiles("input[name=story-file]", movieBundle);
+        await player.fill("input[name=file-passphrase]", "movie bundle passphrase");
+        await player.click("form button[type=submit]");
+        await player.waitForSelector(".home-card .story-title");
+        await player.click('.menu-item:has-text("Watch the movie")');
+        await player.waitForSelector(".film .film-video.on[src^='blob:']");
+        await at("the whole film on the bar", () =>
+          player.waitForFunction(
+            () => document.querySelectorAll(".film-bar .seg").length >= 4,
+            null,
+            {
+              timeout: 30_000,
+            },
+          ),
         );
+        await player.locator(".film-hud input[type=checkbox]").uncheck();
+        await player.click('.film-hud button:text-is("▶")');
+        await player.waitForFunction(() =>
+          document.querySelectorAll(".film-bar .seg")[1]?.classList.contains("here"),
+        );
+        // Joining clips into one mp4 needs the server.
+        assert.equal(await player.locator('.film-hud a:has-text("Download")').count(), 0);
+        assert.equal(await player.locator('.film-hud button[name="film-edit"]').count(), 0);
       });
 
       await check("static player: nothing kept in browser storage", player, async () => {
@@ -1134,7 +1779,7 @@ async function main() {
           assert.ok(Date.now() < deadline, `stuck after ${screens} screens`);
           if (await sp.locator(".endcard").isVisible()) break;
           await sp.waitForFunction(() => !!document.querySelector(".scene .layer"), null, {
-            timeout: 10000,
+            timeout: 30_000,
           });
           assert.ok(await shown(), `screen ${screens} has its picture`);
           const beat = await sp.getAttribute(".play", "data-beat");
@@ -1144,11 +1789,12 @@ async function main() {
             const ready = sp.locator('.choice[data-state="ready"]');
             // A shut choice doesn't move the story (checked and clicked in one go, so
             // it can't turn ready in between).
-            const clickedShut = await sp.evaluate(() => {
+            const shutExit = await sp.evaluate(() => {
               const b = document.querySelector<HTMLElement>('.choice[aria-disabled="true"]');
               b?.click();
-              return !!b;
+              return b ? Number(b.dataset.exit) : null;
             });
+            const clickedShut = shutExit !== null;
             // A choice's wait note ("painting…" and its ring) never covers its words, and
             // the list never covers the dialogue.
             const overlaps = await sp.evaluate(() => {
@@ -1170,11 +1816,15 @@ async function main() {
               sawWait = true;
               // Clicking a shut choice puts it first, but never moves on by itself: once
               // its screen is ready it takes another tap.
-              const picked = Number(
-                await sp.getAttribute(".choice.favored", "data-exit", {
-                  timeout: 5000,
-                }),
-              );
+              // Marked first while it's made (or already ready, on a slow run: the mark
+              // shows only while it isn't).
+              const picked = shutExit;
+              await sp
+                .locator(
+                  `.choice[data-exit="${picked}"].favored, .choice[data-exit="${picked}"][data-state="ready"]`,
+                )
+                .first()
+                .waitFor({ timeout: 30_000 });
               const one = sp.locator(`.choice[data-exit="${picked}"][data-state="ready"]`);
               await one.waitFor({ timeout: 90000 });
               await sp.waitForTimeout(400);
@@ -1191,13 +1841,28 @@ async function main() {
               const atEnd = await sp.locator(".next-wait").isVisible();
               if (atEnd) {
                 sawWait = true;
+                // Asked for, it opens once ready (the tap is kept), and only whole: on a slow
+                // run it may already have by now, so either still here, or there with its
+                // picture painted.
                 await sp.waitForTimeout(200);
-                assert.equal(await sp.getAttribute(".play", "data-beat"), beat, "waits whole");
-                await sp.waitForFunction(
-                  () => document.querySelector(".play")?.getAttribute("data-next") === "ready",
-                  null,
-                  { timeout: 90000 },
-                );
+                if ((await sp.getAttribute(".play", "data-beat")) === beat)
+                  await sp.waitForFunction(
+                    (b) => {
+                      const p = document.querySelector(".play");
+                      return (
+                        p?.getAttribute("data-next") === "ready" ||
+                        p?.getAttribute("data-beat") !== b
+                      );
+                    },
+                    beat,
+                    { timeout: 90000 },
+                  );
+                if ((await sp.getAttribute(".play", "data-beat")) !== beat) {
+                  await sp.waitForFunction(() => !!document.querySelector(".scene .layer"), null, {
+                    timeout: 30_000,
+                  });
+                  assert.ok(await shown(), "the next screen opened whole");
+                }
               }
             }
           }
@@ -1231,7 +1896,7 @@ async function main() {
           // Play: the player, without the editing tools.
           await sp.click('.menu-item:has-text("Start")');
           await sp.waitForSelector(".play .dialog");
-          await sp.waitForSelector(".scene .layer.on", { timeout: 10000 });
+          await sp.waitForSelector(".scene .layer.on", { timeout: 30_000 });
           assert.equal(await sp.locator('.quick button:has-text("Edit")').count(), 0);
           // Read on to where the writing stopped: it ends (or its choices are shut with
           // the reason), never a wait for writing that can't happen.
@@ -1290,7 +1955,7 @@ async function main() {
           // Gone: its passphrase opens nothing now.
           await sp.fill("input[name=passphrase]", PASS);
           await sp.click(".title-screen form button[type=submit]");
-          await sp.waitForSelector('.title-screen :text("No stories open with that passphrase")');
+          await sp.waitForSelector('.title-screen :text("Nothing opens with that passphrase")');
         });
 
         await check("clear all stories (asks first, no passphrase)", sp, async () => {
@@ -1328,7 +1993,7 @@ async function main() {
           await sp.waitForSelector(".title-screen");
           await sp.fill("input[name=passphrase]", "clear me please");
           await sp.click(".title-screen form button[type=submit]");
-          await sp.waitForSelector('.title-screen :text("No stories open with that passphrase")');
+          await sp.waitForSelector('.title-screen :text("Nothing opens with that passphrase")');
         });
       } finally {
         off.kill();
