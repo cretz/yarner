@@ -2179,6 +2179,47 @@ async fn a_storys_loras_go_with_its_pictures() {
     );
 }
 
+/// Work on its way to the backend as the GPU is given back, or the story is locked, is
+/// cancelled once it gets there: it isn't left to run (holding the GPU, or the key).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_being_sent_when_stopped_doesnt_run_on() {
+    for lock in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(dir.path());
+        inst.create_story("pw", b"{}").unwrap();
+        let long = Duration::from_secs(60);
+        let mock = MockThinfer::new(Timing {
+            text: long,
+            image: long,
+            video: long,
+            audio: long,
+        });
+        mock.slow_submit(Duration::from_millis(500));
+        let e = open(&inst, "pw", mock.clone());
+        setup(&e);
+        let play = e.new_play("p").unwrap();
+        let _ = e.advance(&play, None).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while e.running() == 0 {
+            assert!(std::time::Instant::now() < deadline, "nothing ever ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if lock {
+            e.shutdown().await;
+        } else {
+            e.hold(true);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while e.running() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ran on (locked: {lock})"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
 /// "Pause" gives the GPU back: running work is cancelled (and the server going away under
 /// it isn't a failure), nothing starts while held, and resuming carries on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

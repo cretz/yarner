@@ -317,6 +317,8 @@ struct State {
     /// The GPU is given back ("Pause"): nothing runs, and what was running was
     /// cancelled, to be made again on resume (never counted as a failure).
     held: bool,
+    /// The story is locked: this engine is done.
+    closed: bool,
     /// Learned job durations (seconds), for the media gate.
     durations: HashMap<JobKind, f64>,
     /// The backend text session (model, id) and each beat's node in it.
@@ -473,6 +475,7 @@ impl Engine {
                 depth,
                 fill: false,
                 held: false,
+                closed: false,
                 paused: false,
                 durations: HashMap::new(),
                 session: None,
@@ -631,6 +634,7 @@ impl Engine {
         let jobs: Vec<JobId> = {
             let mut st = self.st();
             st.paused = true;
+            st.closed = true;
             st.wanted_paths.clear();
             st.active.clear();
             st.tasks.values().filter_map(|t| t.job.clone()).collect()
@@ -4309,10 +4313,18 @@ async fn run_job_streaming(
     if kind == JobKind::Video && crate::movie::is_movie(&e.st().graph) {
         e.inner.backend.steady(&sub.id);
     }
-    if let Some(t) = e.st().tasks.get_mut(key) {
-        t.job = Some(sub.id.clone());
-        // If it changed while this was on its way, the tick sends the change.
-        t.sent = priority;
+    let stopped = {
+        let mut st = e.st();
+        if let Some(t) = st.tasks.get_mut(key) {
+            t.job = Some(sub.id.clone());
+            // If it changed while this was on its way, the tick sends the change.
+            t.sent = priority;
+        }
+        st.held || st.closed
+    };
+    // Stopped while this was on its way: whoever stopped it couldn't see it to cancel.
+    if stopped {
+        e.inner.backend.cancel(&sub.id).await;
     }
     let mut done = sub.done;
     let mut text = sub.text;

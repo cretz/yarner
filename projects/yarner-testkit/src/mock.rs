@@ -193,6 +193,8 @@ struct Q {
     /// How long sending a clip that carries a take on takes (its last frame is decoded
     /// first, as the real backend does).
     take_submit: Duration,
+    /// How long sending any job takes.
+    slow_submit: Duration,
     seq: u64,
     stats: Stats,
     /// Session nodes: the whole conversation up to and including that reply.
@@ -285,6 +287,11 @@ impl MockThinfer {
     /// before's last frame first: ~4 s for a 12 s clip).
     pub fn take_submit(&self, d: Duration) {
         self.q.lock().unwrap().take_submit = d;
+    }
+
+    /// Sending any job takes `d`.
+    pub fn slow_submit(&self, d: Duration) {
+        self.q.lock().unwrap().slow_submit = d;
     }
 
     /// Pictures and video can't pause (a waiting reader's text queues behind them).
@@ -805,6 +812,10 @@ impl Backend for MockThinfer {
                 && (v.from_video.is_some() || v.from_frame.is_some())
             {
                 let d = self.q.lock().unwrap().take_submit;
+                tokio::time::sleep(d).await;
+            }
+            let d = self.q.lock().unwrap().slow_submit;
+            if !d.is_zero() {
                 tokio::time::sleep(d).await;
             }
             let (tx, rx) = oneshot::channel();
