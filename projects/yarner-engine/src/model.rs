@@ -1257,7 +1257,8 @@ impl Graph {
                 });
             }
         }
-        edges.sort_by(|a, b| (&a.from, a.exit, &a.to).cmp(&(&b.from, b.exit, &b.to)));
+        // Stable: an exit's versions stay oldest first (the newest is the one followed).
+        edges.sort_by(|a, b| (&a.from, a.exit).cmp(&(&b.from, b.exit)));
         out.extend(edges.into_iter().map(Record::Edge));
         out
     }
@@ -2468,11 +2469,18 @@ mod tests {
         assert_eq!(g.follow("r", 0, None).unwrap().id, "a2");
         assert_eq!(g.follow("r", 0, Some("a")).unwrap().id, "a");
 
+        // Written out and read back, the versions keep their order, whatever their ids.
+        g.apply(Record::Beat(beat("a1", Some(("r", 0)), Next::End)));
+        g.apply(edge("r", 0, "a1"));
+        let mut g2 = Graph::default();
+        g.records(false).into_iter().for_each(|r| g2.apply(r));
+        assert_eq!(g2.versions("r", 0), ["a", "a2", "a1"]);
+
         let recs = g.records(true);
         let mut g2 = Graph::default();
         recs.into_iter().for_each(|r| g2.apply(r));
         assert!(!g2.beats.contains_key("a"));
-        assert_eq!(g2.versions("r", 0), ["a2"]);
+        assert_eq!(g2.versions("r", 0), ["a2", "a1"]);
 
         // Overwrite r: new epoch, old exits gone.
         let mut r = beat("r", None, Next::Continue);

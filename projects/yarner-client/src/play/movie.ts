@@ -5,7 +5,15 @@
 // anywhere on it to go to that moment. In Watch & edit, Edit opens the same panel as a
 // story's (this clip, its prompt, setup, settings, the queue).
 
-import type { FilmClip, FilmView, Making, PlayView, QueueEntry, Writing } from "../api.ts";
+import {
+  takeUrl,
+  type FilmClip,
+  type FilmView,
+  type Making,
+  type PlayView,
+  type QueueEntry,
+  type Writing,
+} from "../api.ts";
 import type { Nav } from "../main.ts";
 import type { Source } from "../source.ts";
 import { batch, h, onCleanup, signal, toast, took, untrack, when } from "../ui.ts";
@@ -74,7 +82,7 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
 
   const clip = (i = at()): FilmClip | null => film()?.clips[i] ?? null;
   const ready = (c: FilmClip | null) => !!c && c.status === "ready" && !!c.media;
-  const urlOf = (c: FilmClip) => `${src.mediaUrl(c.media!)}?take=${c.tries}`;
+  const urlOf = (c: FilmClip) => takeUrl(src.mediaUrl(c.media!), c.tries);
 
   // Two players: the next clip loads in the hidden one, then they swap (no gap at a cut).
   const mk = () =>
@@ -131,8 +139,10 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
       const f = await src.film(playId);
       film.set(f);
       // Caught up with the making: carry on once the clip waited for is made.
-      if (waiting() && ready(clip())) show(at(), auto() || playing());
-      else if (!waiting()) load(behind(), clip(at() + 1));
+      if (waiting() && ready(clip())) {
+        show(at(), auto() || playing());
+        void moveTo(at());
+      } else if (!waiting()) load(behind(), clip(at() + 1));
       // A new take of the clip on screen: shown from the start.
       const c = clip();
       if (c && ready(c) && shown().dataset.src && shown().dataset.src !== urlOf(c)) {
@@ -246,6 +256,11 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
     clearTimeout(titleTimer);
     players.forEach((v) => v.pause());
   });
+
+  const previous = () => {
+    show(Math.max(0, at() - 1), playing());
+    void moveTo(at());
+  };
 
   const toggle = () => {
     // Not loaded yet (the film is still being asked for): played as soon as it is.
@@ -443,7 +458,7 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
         "div",
         { class: "row" },
         h("button", { class: "ghost", onClick: () => nav.go({ to: "home" }) }, "Back"),
-        h("button", { class: "ghost", onClick: () => show(Math.max(0, at() - 1), playing()) }, "◀"),
+        h("button", { class: "ghost", onClick: previous }, "◀"),
         h("button", { class: "ghost", onClick: toggle }, () => (playing() ? "Pause" : "Play")),
         h("button", { class: "ghost", onClick: () => void next() }, "▶"),
         h(

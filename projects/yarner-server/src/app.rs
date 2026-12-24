@@ -237,7 +237,11 @@ pub fn router(state: Shared) -> Router {
         .route("/api/vault/adapters", get(adapters))
         .route("/api/clear-all", post(clear_all))
         .route("/api/stories", post(create_story))
-        .route("/api/import", post(import))
+        // A bundle holds a whole story's pictures and videos.
+        .route(
+            "/api/import",
+            post(import).layer(axum::extract::DefaultBodyLimit::max(1 << 30)),
+        )
         .nest("/api/s/{h}", story)
         // API misses are JSON 404s, never the client's index.html.
         .route("/api/{*rest}", axum::routing::any(api_missing))

@@ -230,6 +230,11 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
+    /// Whether a file from elsewhere may ask for this much work (well above the default).
+    pub(crate) fn reasonable(&self) -> bool {
+        self.m_kib <= 512 * 1024 && self.t <= 16 && self.p <= 8
+    }
+
     /// Cheap parameters. Tests only: real installs always use the default.
     pub fn insecure_fast() -> Self {
         Self {

@@ -105,7 +105,18 @@ async fn a_station_plays_songs_one_after_another_and_asks_how_each_went() {
     let liked = view.library.iter().find(|s| s.id == first.id).unwrap();
     assert_eq!((liked.reacted, liked.liked), (true, Some(true)));
     // The DJ heard the vibe and the reactions; the music model got what the DJ wrote.
-    let stats = mock.stats();
+    // (Songs are written ahead: one already under way hadn't heard the last reaction.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let stats = loop {
+        let s = mock.stats();
+        if (s.dj_turns.iter().any(|t| t.contains("[didn't like]"))
+            && s.songs.iter().any(|x| x.lyrics.is_empty()))
+            || std::time::Instant::now() > deadline
+        {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert!(stats.dj_turns.iter().all(|t| t.contains(VIBE)));
     assert!(stats.dj_turns.iter().any(|t| t.contains("[liked]")));
     assert!(stats.dj_turns.iter().any(|t| t.contains("[didn't like]")));
@@ -126,6 +137,8 @@ async fn failed_songs_dont_stop_the_station() {
         Timing::instant(),
         RadioSettings {
             replay: false,
+            // One at a time, so the failures below all fall on the first two songs.
+            songs_ahead: 1,
             ..Default::default()
         },
     );
@@ -377,6 +390,12 @@ async fn a_finished_station_makes_nothing_new() {
     next(&e, &play, None).await;
     e.set_finished(true).unwrap();
     assert!(e.request_song("more", None).is_err());
+    // A song already being written when the station is finished is still counted.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !e.idle() {
+        assert!(std::time::Instant::now() < deadline, "never went idle");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let made = mock.stats().dj_turns.len();
     // Through what's made, then the end, never a wait.
     for _ in 0..10 {

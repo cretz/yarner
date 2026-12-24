@@ -1,7 +1,7 @@
 // The full-bleed scene: the picture (or video) on screen, crossfading when it changes.
 // Until the new media is ready (and decoded), the previous one stays up.
 
-import type { MediaView } from "../api.ts";
+import { takeUrl, type MediaView } from "../api.ts";
 import { keepVideoFrame } from "../map.ts";
 import { effect, h, signal } from "../ui.ts";
 
@@ -26,7 +26,7 @@ export function scene(
   // A picture tried again (or an earlier take put back) is a new picture under the same
   // id: its take tells them apart, and its address changes with it.
   const key = (m: MediaView) => (m.take ? `${m.id}#${m.take}` : m.id);
-  const src = (m: MediaView) => (m.take ? `${url(m.id)}?take=${m.take}` : url(m.id));
+  const src = (m: MediaView) => (m.take ? takeUrl(url(m.id), m.take) : url(m.id));
 
   /** Fetch and decode a picture before it's needed (bounded wait). */
   async function prepare(m: MediaView | null | undefined): Promise<void> {

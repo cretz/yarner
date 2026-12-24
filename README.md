@@ -81,3 +81,10 @@ forget it, they are gone.** Keys stay in memory only while something is open.
 
 See [yarner-client](projects/yarner-client/README.md) for the web client. The rest is Rust:
 `cargo test` in `projects`.
+
+## Contributing
+
+yarner is developed by AI, and the code quality reflects that.
+
+- **Issues** are welcome: bugs, ideas and questions.
+- **Pull requests** are not accepted.

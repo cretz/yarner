@@ -2,7 +2,8 @@
 //!
 //! Layout: `magic(4) | version(1) | file_id(16)` then frames `len(u32 LE) | ciphertext`.
 //! Frame `i` is sealed under the file's subkey with counter nonce `i`. A torn tail (crash
-//! mid-append) fails to open and is cut off when the log is next opened for appending.
+//! mid-append) fails to open and is cut off when the log is next opened for appending; the
+//! log is then sealed again under a new file id, so the torn frame's nonce is never reused.
 //! Frame 0 is a fixed check value, so a wrong key is an error instead of looking like an
 //! empty (and then truncated) log.
 
@@ -103,6 +104,8 @@ pub struct LogFile {
     key: Key,
     file_id: [u8; ID_LEN],
     next: u64,
+    /// An append failed partway: its nonce is spent, so nothing more goes in this file.
+    broken: bool,
 }
 
 impl LogFile {
@@ -119,17 +122,23 @@ impl LogFile {
             key,
             file_id,
             next: 1,
+            broken: false,
         })
     }
 
-    /// Open an existing log, returning its records. A torn tail is truncated.
+    /// Open an existing log, returning its records. A torn tail is dropped.
     pub fn open(data_key: &Key, path: &Path) -> Result<(Self, Records), Error> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let (records, intact) = decode(data_key, &bytes)?;
         if intact < bytes.len() {
-            file.set_len(intact as u64)?;
+            // Part of a frame may already be on disk under the next nonce: the records move
+            // to a new file id (so a new subkey) before anything is appended.
+            drop(file);
+            bytes = encode(data_key, records.iter().map(|r| &r[..]));
+            crate::store::write_atomic(path, &bytes)?;
+            file = OpenOptions::new().read(true).write(true).open(path)?;
         }
         file.seek(SeekFrom::End(0))?;
         let file_id: [u8; ID_LEN] = bytes[5..HEADER_LEN].try_into().expect("id length");
@@ -139,15 +148,21 @@ impl LogFile {
                 key: file_key(data_key, &file_id),
                 file_id,
                 next: records.len() as u64 + 1,
+                broken: false,
             },
             records,
         ))
     }
 
     pub fn append(&mut self, record: &[u8]) -> Result<(), Error> {
+        if self.broken {
+            return Err(std::io::Error::other("an earlier write failed: open it again").into());
+        }
         let frame = seal_frame(&self.key, &self.file_id, self.next, record);
+        self.broken = true;
         self.file.write_all(&frame)?;
         self.file.sync_data()?;
+        self.broken = false;
         self.next += 1;
         Ok(())
     }
@@ -179,7 +194,11 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(&[9, 0, 0, 0, 1, 2]).unwrap();
         drop(f);
+        let id = |p: &Path| std::fs::read(p).unwrap()[5..HEADER_LEN].to_vec();
+        let torn = id(&path);
         let (mut log, recs) = LogFile::open(&k, &path).unwrap();
+        // Under a new id, so the torn frame's nonce isn't used again with the same key.
+        assert_ne!(id(&path), torn);
         assert_eq!(
             recs.iter().map(|r| &r[..]).collect::<Vec<_>>(),
             [b"one", b"two"]

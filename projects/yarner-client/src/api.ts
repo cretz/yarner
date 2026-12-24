@@ -697,6 +697,11 @@ export const importBundle = (file: Blob, bundlePassphrase: string, passphrase: s
     },
   });
 
+/** A media address for one take of it, so a new take isn't mistaken for the old one. An
+ * exported story's blob addresses can't take a query (and never get a new take). */
+export const takeUrl = (url: string, take: number) =>
+  url.startsWith("blob:") ? url : `${url}?take=${take}`;
+
 const q = (params: Record<string, string | null | undefined>) => {
   const s = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v != null) s.set(k, v);

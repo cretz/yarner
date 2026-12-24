@@ -115,6 +115,9 @@ impl<R: Read + Seek> Bundle<R> {
             .and_then(|s| B64.decode(s).ok())
             .ok_or(Error::Corrupt("bundle salt"))?;
         let kdf = header.kdf.ok_or(Error::Corrupt("bundle kdf"))?;
+        if !kdf.reasonable() {
+            return Err(Error::Corrupt("bundle kdf"));
+        }
         let kek = crypto::derive_kek(passphrase, &salt, kdf)?;
         let (id, key) = header.unwrap(&kek)?;
         b.header = header;
@@ -137,8 +140,12 @@ impl<R: Read + Seek> Bundle<R> {
     fn entry_bytes(&mut self, name: &str) -> Result<Vec<u8>, Error> {
         let (start, len) = self.span(name)?;
         self.reader.seek(SeekFrom::Start(start))?;
-        let mut b = vec![0u8; len as usize];
-        self.reader.read_exact(&mut b)?;
+        // The length is the file's own claim: memory is only taken for bytes really there.
+        let mut b = Vec::new();
+        (&mut self.reader).take(len).read_to_end(&mut b)?;
+        if b.len() as u64 != len {
+            return Err(Error::Corrupt("bundle entry cut short"));
+        }
         Ok(b)
     }
 

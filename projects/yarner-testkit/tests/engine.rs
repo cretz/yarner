@@ -650,8 +650,9 @@ async fn the_opening_beat_gets_its_picture() {
                 "{sent:?}"
             );
             assert!(
-                sent.iter()
-                    .any(|p| p.contains(DESCR) || p.contains("A fisherman.")),
+                sent.iter().any(|p| p.contains(DESCR)
+                    || p.contains("A fisherman.")
+                    || p.contains("Whitewashed tower on a basalt spit.")),
                 "{sent:?}"
             );
             return;

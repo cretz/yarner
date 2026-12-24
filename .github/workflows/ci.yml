@@ -59,7 +59,8 @@ jobs:
   # The web client (with the wasm read-only player) checked, built, and driven in a real
   # browser against the server with its mock generator, and as a static player.
   client:
-    runs-on: ubuntu-latest
+    # Not `latest`: the pinned Playwright has no browser for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
