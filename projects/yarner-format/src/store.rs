@@ -363,7 +363,7 @@ impl Story {
     pub fn open_graph(&self) -> Result<(LogFile, log::Records), Error> {
         let graph = self.dir.join("graph");
         let mut records = match fs::read(graph.join("base")) {
-            Ok(b) => log::decode(&self.key, &b)?.0,
+            Ok(b) => log::decode_whole(&self.key, &b)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };

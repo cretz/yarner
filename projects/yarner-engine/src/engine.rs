@@ -1857,9 +1857,7 @@ impl Engine {
             }
             out
         };
-        for r in records {
-            self.write(r)?;
-        }
+        self.write_all(records)?;
         diag!(event = "delete", with_this, depth = path.len());
         if with_this {
             self.rewind_to(play, path.len() - 2)?;
@@ -2676,11 +2674,19 @@ impl Engine {
     // Storage.
 
     fn write(&self, r: Record) -> Result<()> {
-        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&r).expect("json"));
+        self.write_all([r])
+    }
+
+    /// Write records that belong together (a beat and the way to it): the log is only
+    /// compacted once they're all in, as it keeps just what the story leads to.
+    fn write_all(&self, records: impl IntoIterator<Item = Record>) -> Result<()> {
         let mut st = self.st();
-        st.log.append(&bytes)?;
-        st.appended += 1;
-        st.graph.apply(r);
+        for r in records {
+            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&r).expect("json"));
+            st.log.append(&bytes)?;
+            st.appended += 1;
+            st.graph.apply(r);
+        }
         if st.appended >= self.inner.cfg.compact_after {
             let recs: Vec<Vec<u8>> = st
                 .graph
@@ -2692,7 +2698,7 @@ impl Engine {
                 .inner
                 .story
                 .compact_graph(recs.iter().map(Vec::as_slice))?;
-            st.appended = recs.len();
+            st.appended = 0;
         }
         Ok(())
     }
@@ -2718,7 +2724,7 @@ impl Engine {
             .inner
             .story
             .compact_graph(recs.iter().map(Vec::as_slice))?;
-        st.appended = recs.len();
+        st.appended = 0;
         Ok(())
     }
 }
@@ -6298,10 +6304,7 @@ fn commit_beat(
     for m in media {
         e.write(Record::Media(m))?;
     }
-    e.write(Record::Beat(beat))?;
-    for ed in edges {
-        e.write(Record::Edge(ed))?;
-    }
+    e.write_all(std::iter::once(Record::Beat(beat)).chain(edges.into_iter().map(Record::Edge)))?;
     // A fork of the opening moves the playthroughs on an opening onto the new one.
     if let TaskKey::Fork { from, .. } = key
         && from.is_empty()

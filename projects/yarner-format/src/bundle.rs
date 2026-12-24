@@ -154,7 +154,7 @@ impl<R: Read + Seek> Bundle<R> {
 
     pub fn records(&mut self) -> Result<log::Records, Error> {
         let sealed = self.entry_bytes("graph")?;
-        Ok(log::decode(&self.key, &sealed)?.0)
+        log::decode_whole(&self.key, &sealed)
     }
 
     pub fn blob_ids(&self) -> Vec<String> {
@@ -202,7 +202,7 @@ impl<R: Seek> Window<R> {
 
 impl<R: Read + Seek> Read for Window<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = (self.len - self.pos) as usize;
+        let left = self.len.saturating_sub(self.pos) as usize;
         let n = buf.len().min(left);
         if n == 0 {
             return Ok(0);

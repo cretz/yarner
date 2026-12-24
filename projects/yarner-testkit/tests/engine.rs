@@ -1769,6 +1769,52 @@ async fn the_opening_can_be_forked_and_switched_back() {
     assert_eq!(e.with_graph(|g| g.openings.len()), 2);
 }
 
+/// A long story is tidied on disk as it's written: every screen is still there, and leads
+/// on as it did, when it's opened again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tidying_a_long_story_loses_nothing_written() {
+    // Every screen and where each of its ways on leads.
+    let shape = |e: &Engine| {
+        e.with_graph(|g| {
+            let mut v: Vec<(String, Vec<Vec<String>>)> = g
+                .reachable()
+                .into_iter()
+                .filter_map(|id| g.beats.get(&id))
+                .map(|b| {
+                    let ways = (0..b.next.exits()).map(|x| g.versions(&b.id, x).to_vec());
+                    (b.id.clone(), ways.collect())
+                })
+                .collect();
+            v.sort();
+            v
+        })
+    };
+    // Tidied last at many different moments: one of them is just as a screen is written.
+    for compact_after in 20..50 {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = install(dir.path());
+        inst.create_story("pw", b"{}").unwrap();
+        let mock = MockThinfer::new(Timing::instant());
+        mock.end_at(6);
+        let story = inst.unlock("pw").unwrap().pop().unwrap();
+        let cfg = Config {
+            tool_rounds: 0,
+            compact_after,
+            ..Config::default()
+        };
+        let e = Engine::open(story, mock.clone(), cfg).unwrap();
+        setup(&e);
+        let play = e.new_play("p").unwrap();
+        playtest::run(&e, &play, &fast_player(1)).await;
+        settle(&e).await;
+        let before = shape(&e);
+        assert!(before.len() > 4, "a story of some length: {}", before.len());
+        drop(e);
+        let e = open(&inst, "pw", mock);
+        assert_eq!(shape(&e), before, "tidied after {compact_after}");
+    }
+}
+
 /// A new shape saved while the picture is being made: the picture at the old size isn't
 /// kept over the request for the new one (it was, for good: nothing looks at a ready
 /// picture again).

@@ -86,6 +86,16 @@ pub fn decode(data_key: &Key, bytes: &[u8]) -> Result<(Records, usize), Error> {
     Ok((out, pos))
 }
 
+/// Decode a log written in one go (a snapshot, an export): unlike one being appended to,
+/// it has no torn tail to forgive, so anything unreadable in it is damage.
+pub fn decode_whole(data_key: &Key, bytes: &[u8]) -> Result<Records, Error> {
+    let (records, intact) = decode(data_key, bytes)?;
+    if intact < bytes.len() {
+        return Err(Error::Corrupt("damaged records"));
+    }
+    Ok(records)
+}
+
 /// Seal a whole log in memory (snapshots, exports).
 pub fn encode<'a>(data_key: &Key, records: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let file_id: [u8; ID_LEN] = crypto::random_array();
@@ -221,5 +231,10 @@ mod tests {
         let (recs, _) = decode(&k, &sealed).unwrap();
         assert_eq!(recs.len(), 2);
         assert_eq!(&recs[1][..], b"bc");
+        // Damage in one written whole is an error, not a shorter story.
+        assert_eq!(decode_whole(&k, &sealed).unwrap().len(), 2);
+        let mut bad = sealed.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(decode_whole(&k, &bad).is_err());
     }
 }
