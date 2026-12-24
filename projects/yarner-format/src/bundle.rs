@@ -4,8 +4,11 @@
 //! ```text
 //! header.json   like a story header, plus its own salt and KDF cost
 //! graph         log-format records
-//! blobs/<id>    sealed blobs, byte for byte as stored
+//! blobs/<id>    sealed blobs
 //! ```
+//!
+//! A bundle has a key (and id) of its own, and an imported story another: whoever can open
+//! a bundle holds no key to the story it came from, or to anyone's copy of it.
 //!
 //! Entries are stored uncompressed so a reader can seek straight into a blob.
 
@@ -20,10 +23,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::Error;
-use crate::blob::BlobReader;
+use crate::blob::{BlobReader, reseal};
 use crate::crypto::{self, ID_LEN, Key, SALT_LEN};
-use crate::log::{self, LogFile};
-use crate::store::{Header, Install, Story, parse_id, write_atomic};
+use crate::log;
+use crate::store::{Header, Install, Story, parse_id};
 
 fn opts() -> SimpleFileOptions {
     SimpleFileOptions::default()
@@ -53,7 +56,8 @@ pub fn export<'a, W: Write + Seek>(
     let kdf = install.kdf();
     let kek = crypto::derive_kek(passphrase, &salt, kdf)?;
     let meta = story.meta()?;
-    let mut header = Header::new(story.raw_id(), &kek, story.key(), &meta);
+    let (id, key) = (crypto::random_array(), Key::random());
+    let mut header = Header::new(&id, &kek, &key, &meta);
     header.salt = Some(B64.encode(salt));
     header.kdf = Some(kdf);
 
@@ -61,12 +65,11 @@ pub fn export<'a, W: Write + Seek>(
     zip.start_file("header.json", opts()).map_err(zip_err)?;
     zip.write_all(&serde_json::to_vec(&header).expect("json"))?;
     zip.start_file("graph", opts()).map_err(zip_err)?;
-    zip.write_all(&log::encode(story.key(), records))?;
+    zip.write_all(&log::encode(&key, records))?;
     for id in blob_ids {
         zip.start_file(format!("blobs/{id}"), opts())
             .map_err(zip_err)?;
-        let mut f = File::open(story.blob_file(id)?)?;
-        std::io::copy(&mut f, &mut zip)?;
+        reseal(&mut story.open_blob(id)?, &key, &mut zip)?;
     }
     zip.finish().map_err(zip_err)
 }
@@ -239,20 +242,32 @@ pub fn import<R: Read + Seek>(
 ) -> Result<Story, Error> {
     let mut bundle = Bundle::open(reader, bundle_passphrase)?;
     let meta = bundle.meta()?;
-    let graph = bundle.entry_bytes("graph")?;
     // Validate before writing anything.
-    log::decode(&bundle.key, &graph)?;
-    let story = install.create_story_with_key(passphrase, &meta, bundle.key.clone())?;
-    write_atomic(&story.dir().join("graph").join("base"), &graph)?;
-    for id in bundle.blob_ids() {
-        parse_id(&id)?;
-        let sealed = bundle.entry_bytes(&format!("blobs/{id}"))?;
-        let path = story.blob_file(&id)?;
-        write_atomic(&path, &sealed)?;
+    let records = bundle.records()?;
+    let story = install.create_story(passphrase, &meta)?;
+    let mut fill = || -> Result<(), Error> {
+        story.compact_graph(records.iter().map(|r| &r[..]))?;
+        for id in bundle.blob_ids() {
+            parse_id(&id)?;
+            let path = story.blob_file(&id)?;
+            let tmp = path.with_extension("tmp");
+            let out = reseal(
+                &mut bundle.open_blob(&id)?,
+                story.key(),
+                File::create(&tmp)?,
+            )?;
+            out.sync_all()?;
+            drop(out);
+            std::fs::rename(&tmp, &path)?;
+        }
+        Ok(())
+    };
+    match fill() {
+        Ok(()) => Ok(story),
+        // A damaged bundle leaves no half a story behind.
+        Err(e) => {
+            let _ = story.delete();
+            Err(e)
+        }
     }
-    drop(LogFile::open(
-        story.key(),
-        &story.dir().join("graph").join("log"),
-    )?);
-    Ok(story)
 }

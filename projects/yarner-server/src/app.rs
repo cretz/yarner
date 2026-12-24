@@ -1554,9 +1554,12 @@ async fn client(s: Shared, h: String, e: Engine, play: Option<String>, mut sock:
     }
     let mut events = e.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    // Once the story is locked nothing more of it goes out, and this lets go of its key.
+    let locked = || !s.open.lock().expect("open").contains_key(&h);
     loop {
         tokio::select! {
             ev = events.recv() => match ev {
+                Ok(_) if locked() => break,
                 Ok(ev) => {
                     if sock.send(WsMessage::Text(serde_json::to_string(&ev).expect("json").into())).await.is_err() {
                         break;
@@ -1568,6 +1571,9 @@ async fn client(s: Shared, h: String, e: Engine, play: Option<String>, mut sock:
                 Err(_) => break,
             },
             _ = tick.tick() => {
+                if locked() {
+                    break;
+                }
                 let q = e.queue_for(play.as_deref()).await;
                 let msg = json!({"type": "queue", "jobs": q, "idle": e.idle(), "writing": e.text_summary(20)});
                 if sock.send(WsMessage::Text(msg.to_string().into())).await.is_err() {

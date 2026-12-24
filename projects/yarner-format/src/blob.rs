@@ -168,10 +168,14 @@ impl<R: Read + Seek> BlobReader<R> {
         src.seek(SeekFrom::Start(0))?;
         let mut header = [0u8; HEADER_LEN];
         src.read_exact(&mut header)?;
-        Ok(Self {
+        let mut r = Self {
             opener: ChunkOpener::new(data_key, &header, len)?,
             src,
-        })
+        };
+        // The last chunk says it's the last: opening it first proves the file is whole,
+        // whichever part is read after.
+        r.chunk(r.opener.layout.chunks - 1)?;
+        Ok(r)
     }
 
     pub fn len(&self) -> u64 {
@@ -209,6 +213,19 @@ impl<R: Read + Seek> BlobReader<R> {
     pub fn read_all(&mut self) -> Result<Zeroizing<Vec<u8>>, Error> {
         self.range(0, self.len())
     }
+}
+
+/// Write what `src` holds to `out`, sealed again under `data_key`.
+pub(crate) fn reseal<R: Read + Seek, W: Write>(
+    src: &mut BlobReader<R>,
+    data_key: &Key,
+    out: W,
+) -> Result<W, Error> {
+    let mut w = BlobWriter::new(data_key, out)?;
+    for i in 0..src.opener.layout.chunks {
+        w.write(&src.chunk(i)?)?;
+    }
+    w.finish()
 }
 
 /// Seal a whole buffer in memory.
@@ -250,6 +267,12 @@ mod tests {
         // Drop the last chunk: the new last chunk lacks the last flag.
         let cut = HEADER_LEN + 2 * (CHUNK + TAG_LEN);
         assert!(open_bytes(&k, &sealed[..cut]).is_err());
+        // Cut so the new last chunk would hold nothing: caught on opening, not only when
+        // the end is read.
+        for cut in [HEADER_LEN + TAG_LEN, HEADER_LEN + CHUNK + 2 * TAG_LEN] {
+            let r = BlobReader::new(&k, std::io::Cursor::new(&sealed[..cut]));
+            assert!(r.is_err(), "cut at {cut}");
+        }
         // Swap the first two chunks.
         let mut swapped = sealed.clone();
         let a = HEADER_LEN..HEADER_LEN + CHUNK + TAG_LEN;

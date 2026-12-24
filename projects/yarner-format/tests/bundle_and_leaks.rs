@@ -104,6 +104,32 @@ fn export_import_roundtrip_without_leaks() {
     assert_eq!(&recs[0][..], SECRET_LINE);
     assert!(imported.open_plays().unwrap().1.is_empty());
     assert_eq!(inst2.unlock("mine").unwrap().len(), 1);
+
+    // Every copy has a key of its own: imported again (here, or beside the story it came
+    // from), it shares no saves, and deleting it takes nobody else's.
+    let again = |i: &Install| {
+        let f = std::fs::File::open(&export_path).unwrap();
+        bundle::import(i, f, "share-pw", "another").unwrap()
+    };
+    let (twice, beside) = (again(&inst2), again(&inst));
+    assert_ne!(twice.plays_dir(), imported.plays_dir());
+    assert_ne!(beside.plays_dir(), story.plays_dir());
+    beside.delete().unwrap();
+    assert_eq!(&story.open_plays().unwrap().1[0][..], b"a save game");
+    twice.delete().unwrap();
+    // Nor does the bundle say which story it came from.
+    let id = story.id();
+    assert!(!bytes.windows(id.len()).any(|w| w == id.as_bytes()));
+
+    // A damaged bundle is refused, and leaves nothing behind.
+    let mut bad = bytes.clone();
+    let at = {
+        let mut z = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        z.by_name(&format!("blobs/{blob}")).unwrap().data_start() as usize
+    };
+    bad[at + 30] ^= 1;
+    assert!(bundle::import(&inst2, Cursor::new(&bad), "share-pw", "broken").is_err());
+    assert!(inst2.unlock("broken").unwrap().is_empty());
     assert!(inst2.unlock("share-pw").unwrap().is_empty());
     assert_no_plaintext(dir2.path(), &[SECRET_TITLE, SECRET_LINE, SECRET_IMAGE]);
 }

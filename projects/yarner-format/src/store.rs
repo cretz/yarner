@@ -170,15 +170,7 @@ impl Install {
 
     /// Create a story. `meta` is opaque to the format (title etc.).
     pub fn create_story(&self, passphrase: &str, meta: &[u8]) -> Result<Story, Error> {
-        self.create_story_with_key(passphrase, meta, Key::random())
-    }
-
-    pub(crate) fn create_story_with_key(
-        &self,
-        passphrase: &str,
-        meta: &[u8],
-        key: Key,
-    ) -> Result<Story, Error> {
+        let key = Key::random();
         let kek = self.derive(passphrase)?;
         let id: [u8; ID_LEN] = crypto::random_array();
         let dir = self.root.join("stories").join(hex::encode(id));
@@ -198,7 +190,6 @@ impl Install {
         })
     }
 
-    /// Every story this passphrase opens.
     /// Delete every story (and its playthroughs) in this install, without opening any:
     /// nothing is read, the encrypted files just go.
     pub fn delete_all(&self) -> Result<usize, Error> {
@@ -221,6 +212,7 @@ impl Install {
         Ok(n)
     }
 
+    /// Every story this passphrase opens.
     pub fn unlock(&self, passphrase: &str) -> Result<Vec<Story>, Error> {
         let kek = self.derive(passphrase)?;
         self.unlock_with(&kek)
@@ -281,10 +273,6 @@ impl Story {
 
     pub(crate) fn key(&self) -> &Key {
         &self.key
-    }
-
-    pub(crate) fn raw_id(&self) -> &[u8; ID_LEN] {
-        &self.id
     }
 
     pub(crate) fn header(&self) -> Result<Header, Error> {

@@ -229,8 +229,15 @@ export function each<T>(
 
 // Layers: modal overlays with an Escape stack.
 
-const layers: { close: Fn }[] = [];
+const layers: { close: Fn; el: HTMLElement | null }[] = [];
 export const layerCount = signal(0);
+
+/** Only the top layer takes focus and clicks (and toasts, over everything). */
+function onlyTopLayer() {
+  const top = layers[layers.length - 1]?.el;
+  for (const c of document.body.children)
+    if (c instanceof HTMLElement && c.id !== "toasts") c.inert = !!top && c !== top;
+}
 
 addEventListener("keydown", (e) => {
   if (e.key === "Escape" && layers.length) {
@@ -242,9 +249,9 @@ addEventListener("keydown", (e) => {
 
 /** Mount an overlay on top of everything. `render` gets `close`. */
 export function layer(render: (close: Fn) => Node, onClose?: Fn): Fn {
-  let el: Node | null = null;
   let closed = false;
-  const entry = { close: () => {} };
+  const before = document.activeElement;
+  const entry: (typeof layers)[number] = { close: () => {}, el: null };
   root((dispose) => {
     entry.close = () => {
       if (closed) return;
@@ -252,14 +259,23 @@ export function layer(render: (close: Fn) => Node, onClose?: Fn): Fn {
       layers.splice(layers.indexOf(entry), 1);
       layerCount.set(layers.length);
       dispose();
-      (el as ChildNode | null)?.remove();
+      entry.el?.remove();
+      onlyTopLayer();
+      // Back to what had the focus (its button, most likely), if it's still there.
+      if (before instanceof HTMLElement && before.isConnected)
+        before.focus({ preventScroll: true });
       onClose?.();
     };
-    el = render(entry.close);
+    entry.el = render(entry.close) as HTMLElement;
   });
   layers.push(entry);
   layerCount.set(layers.length);
-  document.body.append(el!);
+  const el = entry.el!;
+  document.body.append(el);
+  onlyTopLayer();
+  const dialog = el.querySelector<HTMLElement>('[role="dialog"]') ?? el;
+  dialog.tabIndex = -1;
+  dialog.focus({ preventScroll: true });
   return entry.close;
 }
 
@@ -274,7 +290,7 @@ export function modal(title: string, body: (close: Fn) => Child, cls = ""): Fn {
       },
       h(
         "div",
-        { class: `modal ${cls}`, role: "dialog", "aria-label": title },
+        { class: `modal ${cls}`, role: "dialog", "aria-modal": "true", "aria-label": title },
         h(
           "header",
           null,

@@ -3084,7 +3084,8 @@ async fn the_fill_order_decides_far_or_wide() {
     // Wide fills level by level: nothing written far below an option left behind.
     // (A few levels of play: when a short way joins what a longer one led to, everything
     // after it is nearer than when it was filled.)
-    assert!(wide.0 <= wide.1 + 5, "wide {wide:?}");
+    // Nothing left behind at all (`usize::MAX`) is the best it can do.
+    assert!(wide.0 <= wide.1.saturating_add(5), "wide {wide:?}");
 }
 
 /// Keep generating goes on while a reader is there, once what they need is made: the

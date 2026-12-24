@@ -290,7 +290,11 @@ export function radioScreen(src: Source, playId: string, nav: Nav): Node {
             return;
           }
           if (!s.ready || !ed) return;
-          ed.radioPlay(playId, s.id).then(apply, report);
+          ed.radioPlay(playId, s.id).then((v) => {
+            // Asked for by name: it plays from the start, even if it's the one on now.
+            playing = "";
+            apply(v);
+          }, report);
           library.set(false);
         },
       },

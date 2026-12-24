@@ -998,6 +998,8 @@ async function main() {
       await page.click('form button[type=submit]:has-text("Import")');
       await page.waitForSelector(".home-card .story-title");
       assert.equal(await page.textContent(".story-title"), TITLE);
+      // Nobody's saves come along, not even from the story it was exported from here.
+      await page.waitForSelector('.menu-item:text-is("Load")[disabled]');
     });
 
     await check("write your own choice at a decision", page, async () => {
@@ -1224,6 +1226,12 @@ async function main() {
     );
 
     await check("Load from the story home keeps the editing tools", page, async () => {
+      await page.click('.menu-item:has-text("Play & edit")');
+      await page.waitForFunction(() => document.querySelector(".play")?.getAttribute("data-beat"));
+      await page.click('.quick button:has-text("Save")');
+      await page.click('.save-slot[data-slot="2"] .save-open');
+      await page.waitForSelector('.toast:has-text("Saved")');
+      await page.click('.quick button:has-text("Home")');
       await page.click('.menu-item:text-is("Load")');
       await page.click('.save-slot[data-slot="2"] .save-open');
       await page.waitForFunction(() => document.querySelector(".play")?.getAttribute("data-beat"));
@@ -1495,9 +1503,26 @@ Slow push in.`);
         await page.click("button.next-song");
         await page.waitForSelector(".now-playing h1.song-title", { timeout: 60_000 });
         const first = await page.textContent(".now-playing h1.song-title");
+        // Picked from the library, the song on now starts over.
+        await page.evaluate(() => {
+          const a = document.querySelector(".radio-audio")!;
+          a.addEventListener("loadstart", () => a.setAttribute("data-again", ""), { once: true });
+        });
+        await page.click("button.open-library");
+        await page.click(".song-row.playing");
+        await page.waitForSelector(".radio-audio[data-again]", { state: "attached" });
         // Moving on asks how it went first.
         await page.click("button.next-song");
+        // The dialog has the keyboard: focus is in it, and the page behind takes none.
+        await page.waitForSelector('.modal [data-reaction="liked"]');
+        const behind = () =>
+          page.evaluate(() => ({
+            inside: !!document.activeElement?.closest(".modal"),
+            inert: document.getElementById("app")!.inert,
+          }));
+        assert.deepEqual(await behind(), { inside: true, inert: true });
         await page.click('[data-reaction="liked"]');
+        assert.deepEqual(await behind(), { inside: false, inert: false });
         await page.waitForFunction(
           (t) => {
             const n = document.querySelector(".now-playing h1.song-title")?.textContent;
@@ -1585,9 +1610,18 @@ Slow push in.`);
       const other = s.opened.find((h) => h !== s.handle);
       assert.ok(s.handle && other, `two stories on the list: ${JSON.stringify(s)}`);
       // The server locks the other (as it does a story left idle).
-      await page.evaluate(async (h) => {
+      // A page still connected to it is cut off.
+      const cut = await page.evaluate(async (h) => {
+        const ws = new WebSocket(`${location.origin.replace("http", "ws")}/api/s/${h}/ws`);
+        await new Promise((ok, no) => ((ws.onopen = ok), (ws.onerror = no)));
+        const closed = new Promise<boolean>((ok) => {
+          ws.onclose = () => ok(true);
+          setTimeout(() => ok(false), 8000);
+        });
         await fetch(`/api/s/${h}/lock`, { method: "POST" });
+        return closed;
       }, other!);
+      assert.ok(cut, "still connected to a locked story");
       // A fresh page on the open story: the list is asked for again (2026-12-05: asking
       // about the locked one forgot the story being watched).
       await page.reload();
