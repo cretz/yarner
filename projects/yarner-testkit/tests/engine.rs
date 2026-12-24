@@ -555,9 +555,11 @@ async fn a_failed_generation_withdraws_its_draft_and_is_retried() {
         }
     }
     assert_eq!(e.advance(&play, None).unwrap(), Advance::Waiting);
-    // Let it succeed: the waiting player still gets the beat.
+    // Let it succeed: the waiting player still gets the beat. A slow machine may have
+    // failed more than once by now, and each failure doubles the wait before the next try.
     mock.fail_text_every(0);
-    for _ in 0..400 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
         if e.advance(&play, None).unwrap() == Advance::Moved {
             break;
         }

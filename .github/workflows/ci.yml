@@ -75,6 +75,8 @@ jobs:
         with:
           tool: wasm-bindgen@0.2.126
       - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: projects/yarner-client/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: 24
