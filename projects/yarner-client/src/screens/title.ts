@@ -316,7 +316,7 @@ function openForm(nav: Nav): Node {
               h(
                 "span",
                 { class: "kind-tag" },
-                r.kind === "movie" ? "Movie" : r.kind === "radio" ? "Radio" : "Story",
+                KINDS.find(([k]) => k === (r.kind ?? "story"))?.[1] ?? "Story",
               ),
             ),
           ),
@@ -383,6 +383,11 @@ const KINDS: [Kind, string, string][] = [
     "radio",
     "Radio",
     "A station that plays songs made for it from a vibe you describe, and keeps them all.",
+  ],
+  [
+    "chat",
+    "Chat",
+    "Make people and a situation, and chat with them: one or a group, with pictures and videos.",
   ],
 ];
 
@@ -452,7 +457,8 @@ function newForm(nav: Nav): Node {
     () =>
       pass() || confirm() ? h("p", { class: "muted small" }, problem() ?? "Looks good.") : null,
     action(
-      () => `Create ${kind() === "radio" ? "station" : kind()}`,
+      () =>
+        `Create ${kind() === "radio" ? "station" : kind() === "chat" ? "chat scenario" : kind()}`,
       async () => {
         const r = await createStory(title().trim() || "Untitled", pass(), kind());
         nav.open(r.handle, { to: "setup" });

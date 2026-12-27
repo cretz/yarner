@@ -3,21 +3,14 @@
 // (step, like a story's screens). The bar is the film's map and its scrubber: one
 // segment per clip (joined where a take carries on, a gap at each cut); tap or drag
 // anywhere on it to go to that moment. In Watch & edit, Edit opens the same panel as a
-// story's (this clip, its prompt, setup, settings, the queue).
+// story's (this clip, its prompt, setup, settings).
 
-import {
-  takeUrl,
-  type FilmClip,
-  type FilmView,
-  type Making,
-  type PlayView,
-  type QueueEntry,
-  type Writing,
-} from "../api.ts";
+import { takeUrl, type FilmClip, type FilmView, type Making, type PlayView } from "../api.ts";
 import type { Nav } from "../main.ts";
+import { covered, onScreen } from "../menu.ts";
 import type { Source } from "../source.ts";
-import { batch, h, onCleanup, signal, toast, took, untrack, when } from "../ui.ts";
-import { editPanel, queueWakeLock } from "./edit.ts";
+import { effect, h, onCleanup, signal, toast, took, untrack, when } from "../ui.ts";
+import { editPanel } from "./edit.ts";
 import { ring } from "./play.ts";
 
 function mmss(secs: number): string {
@@ -41,7 +34,7 @@ function makingText(m: Making, n: number): string {
 }
 
 export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = false): Node {
-  const ed = withEdit ? src.edit : null;
+  const ed = src.edit;
   const film = signal<FilmView | null>(null);
   /** The clip on screen (its index in the film). */
   const at = signal(0);
@@ -74,10 +67,8 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
 
   // Edit (Watch & edit only): the story's panel, over the paused film.
   const editing = signal(false);
-  queueWakeLock(editing);
+  effect(() => nav.mark({ to: "play", play: playId, edit: editing() }));
   const view = signal<PlayView | null>(null);
-  const queue = signal<QueueEntry[]>([]);
-  const writing = signal<Writing | null>(null);
   const setupTick = signal(0);
 
   const clip = (i = at()): FilmClip | null => film()?.clips[i] ?? null;
@@ -126,7 +117,8 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
     behind().pause();
     load(behind(), clip(i + 1));
     shown().currentTime = offset;
-    if ((play || wantPlay) && !editing()) {
+    if (covered.peek() && (play || wantPlay)) wantPlay = true;
+    else if ((play || wantPlay) && !editing()) {
       wantPlay = false;
       void shown()
         .play()
@@ -229,11 +221,11 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
     await refresh();
     const i = Math.max(0, film()?.clips.findIndex((c) => c.beat === v.beat?.id) ?? 0);
     show(i, false);
+    if (withEdit && ed) await openEdit();
   })();
 
   const unsub = src.subscribe(playId, (m) => {
     if (m.type === "queue") {
-      batch(() => (queue.set(m.jobs), writing.set(m.writing ?? null)));
       // How far the clip being made is (the ring and the bar follow it).
       schedule();
       return;
@@ -276,13 +268,33 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
     else shown().pause();
   };
 
-  const openEdit = async () => {
+  async function openEdit() {
     shown().pause();
     hideTitle();
     editing.set(true);
     await moveTo(at());
     await loadView().catch(() => {});
+  }
+
+  const closeEdit = () => {
+    if (!editing.peek()) return;
+    editing.set(false);
+    schedule();
   };
+  onScreen({ play: playId, edit: () => !editing.peek() && openEdit(), base: closeEdit });
+  // Held while the menu or a place covers it, and on again after (unless it's being edited).
+  effect(() => {
+    if (!covered()) return;
+    const was = !shown().paused;
+    shown().pause();
+    return () => {
+      if ((!was && !wantPlay) || editing.peek() || !shown().getAttribute("src")) return;
+      wantPlay = false;
+      void shown()
+        .play()
+        .catch(() => {});
+    };
+  });
 
   // Seeking: tap or drag on the bar goes to that moment of that clip.
   let scrubbing = false;
@@ -457,7 +469,6 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
       h(
         "div",
         { class: "row" },
-        h("button", { class: "ghost", onClick: () => nav.go({ to: "home" }) }, "Back"),
         h("button", { class: "ghost", onClick: previous }, "◀"),
         h("button", { class: "ghost", onClick: toggle }, () => (playing() ? "Pause" : "Play")),
         h("button", { class: "ghost", onClick: () => void next() }, "▶"),
@@ -476,29 +487,6 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
           if (!f) return "";
           return `${mmss(time())} · made ${mmss(f.made_secs)} of up to ${mmss(f.planned_secs)}${f.ended ? " (to the end)" : ""}`;
         }),
-        ed
-          ? h(
-              "button",
-              {
-                class: "ghost",
-                name: "film-edit",
-                title: "Edit (pauses the film)",
-                onClick: () => void openEdit(),
-              },
-              "Edit",
-            )
-          : null,
-        src.filmUrl
-          ? h(
-              "a",
-              {
-                class: "button ghost",
-                href: src.filmUrl(playId),
-                download: "movie.mp4",
-              },
-              "Download",
-            )
-          : null,
       ),
       // What's being made right now (while watching what's made so far).
       () => {
@@ -522,7 +510,6 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
       () =>
         editPanel({
           edit: ed!,
-          info: () => src.info(),
           play: playId,
           view,
           load: async (p) => {
@@ -531,13 +518,8 @@ export function movieScreen(src: Source, playId: string, nav: Nav, withEdit = fa
             schedule();
             return v;
           },
-          queue,
-          writing,
           setupTick,
-          close: () => {
-            editing.set(false);
-            schedule();
-          },
+          close: closeEdit,
           movie: true,
           where: () => {
             const f = film();

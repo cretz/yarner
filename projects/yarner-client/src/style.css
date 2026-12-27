@@ -27,7 +27,7 @@ body {
   height: 100%;
   background: var(--bg);
   color: var(--text);
-  font: 15px/1.5 var(--sans);
+  font: calc(15px * var(--text-size, 1)) / 1.5 var(--sans);
   -webkit-font-smoothing: antialiased;
 }
 
@@ -391,21 +391,6 @@ label.radio {
   overflow: hidden;
 }
 
-.home-backdrop {
-  position: absolute;
-  inset: 0;
-  background-size: cover;
-  background-position: center;
-  filter: saturate(0.9);
-  animation: drift 40s ease-in-out infinite alternate;
-}
-
-@keyframes drift {
-  to {
-    transform: scale(1.06) translateX(-1.5%);
-  }
-}
-
 .home-shade {
   position: absolute;
   inset: 0;
@@ -459,6 +444,11 @@ label.radio {
   gap: 0.8rem;
 }
 
+a.menu-item {
+  color: var(--text);
+  text-decoration: none;
+}
+
 .menu-item small {
   color: var(--muted);
   font-family: var(--sans);
@@ -506,22 +496,6 @@ button.menu-item.primary {
   gap: 1rem;
 }
 
-.page-head {
-  position: sticky;
-  top: 0;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-  padding: 0.9rem 0;
-  background: linear-gradient(var(--bg) 70%, transparent);
-}
-
-.page-head h1 {
-  margin: 0;
-  font-size: 1.6rem;
-}
-
 .card {
   background: var(--panel-solid);
   border: 1px solid var(--line);
@@ -554,6 +528,13 @@ button.menu-item.primary {
   right: 0.6rem;
   bottom: 0.5rem;
   color: var(--muted);
+  pointer-events: none;
+}
+
+/* (Its Remove is under the text: "Saved" goes beside it, on its left.) */
+.prompt-field:has(.prompt-remove) .save-state {
+  right: auto;
+  left: 0.2rem;
 }
 
 .objects {
@@ -1371,21 +1352,6 @@ button.menu-item.primary {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 
-.edit-panel > header {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  padding: 0.7rem max(16px, 1.1rem) 0.5rem;
-}
-
-.edit-panel > header .grow {
-  min-width: 0;
-}
-
-.edit-panel > header .map-open {
-  padding: 0.35em 0.9em;
-}
-
 .edit-tabs {
   display: flex;
   gap: 0.2rem;
@@ -1427,12 +1393,6 @@ button.menu-item.primary {
 
 .edit-pane[hidden] {
   display: none;
-}
-
-.edit-panel > header h2 {
-  margin: 0;
-  font-family: var(--serif);
-  font-weight: 500;
 }
 
 .edit-scroll {
@@ -1721,7 +1681,6 @@ button.menu-item.primary {
   inset: 0;
   z-index: 40;
   background: #0a0b0f;
-  animation: fade 0.2s ease-out;
 }
 
 .map-canvas {
@@ -1731,29 +1690,6 @@ button.menu-item.primary {
   height: 100%;
   touch-action: none;
   cursor: grab;
-}
-
-.map-head {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  display: flex;
-  align-items: center;
-  gap: 0.9rem;
-  padding: 0.6rem 0.9rem 0.6rem 1.2rem;
-  background: linear-gradient(rgba(10, 11, 15, 0.95), rgba(10, 11, 15, 0));
-  pointer-events: none;
-}
-
-.map-head > * {
-  pointer-events: auto;
-}
-
-.map-head h2 {
-  margin: 0;
-  font-family: var(--serif);
-  font-weight: 500;
 }
 
 .legend {
@@ -1956,13 +1892,6 @@ button.primary:disabled {
   border-color: var(--line-strong);
 }
 
-.page-head {
-  background: var(--bg);
-  border-bottom: 1px solid var(--line);
-  margin: 0 -1.2rem;
-  padding: 0.9rem 1.2rem;
-}
-
 .play.editing .choices {
   width: min(560px, 100%);
 }
@@ -2054,30 +1983,9 @@ button.primary:disabled {
   animation: pulse 1.2s ease-in-out infinite;
 }
 
-/* Map on small screens: the header wraps, and closing is always in reach. */
-.map-head {
-  flex-wrap: wrap;
-}
-
-.map .map-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 3;
-  width: 44px;
-  height: 44px;
-  font-size: 1.6rem;
-  border-radius: 50%;
-  background: rgba(12, 13, 19, 0.85);
-  border: 1px solid rgba(255, 255, 255, 0.25);
-}
-
-@media (max-width: 720px) {
+@media (max-width: 1000px) {
   .map .legend {
     display: none;
-  }
-  .map-head {
-    padding-right: 64px;
   }
 }
 
@@ -2455,6 +2363,11 @@ body:has(.play) {
   flex-direction: column;
   gap: 1rem;
 }
+.radio-setup .cards {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
 .radio-top,
 .library-top {
   display: flex;
@@ -2519,4 +2432,635 @@ body:has(.play) {
 }
 .song-meta {
   white-space: nowrap;
+}
+
+/* The menu: its button in the same corner of every screen and place. */
+.menu-button {
+  position: fixed;
+  top: calc(10px + env(safe-area-inset-top));
+  left: calc(10px + env(safe-area-inset-left));
+  z-index: 35;
+  width: 42px;
+  height: 42px;
+  font-size: 1.25rem;
+  background: rgba(8, 9, 12, 0.6);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+}
+.app:has(.play.hide-ui) .menu-button {
+  opacity: 0;
+  pointer-events: none;
+}
+/* Room for it beside each screen's own heading. */
+.play .status {
+  left: calc(62px + env(safe-area-inset-left));
+  top: 18px;
+}
+.library-top,
+.radio-top {
+  padding-left: 62px;
+  min-height: 60px;
+}
+/* The bar every place has, the same everywhere. */
+.place-bar,
+.cover > .modal > .place-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  min-height: calc(62px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) calc(10px + env(safe-area-inset-right)) 0
+    calc(64px + env(safe-area-inset-left));
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.place-bar h2 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 1.3rem;
+  font-weight: 500;
+}
+.place-bar .close {
+  margin-left: auto;
+  width: 42px;
+  height: 42px;
+  font-size: 1.6rem;
+}
+.place-bar .start {
+  margin-left: auto;
+}
+.place-bar .start + .close {
+  margin-left: 0;
+}
+.place-bar .start[hidden] + .close {
+  margin-left: auto;
+}
+.place {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.place > .home {
+  flex: 1;
+  min-height: 0;
+}
+.place > .page {
+  width: 100%;
+}
+/* Under the bar, wrapping: all of it in view on a phone held upright. */
+.map-tools {
+  position: absolute;
+  top: calc(62px + env(safe-area-inset-top));
+  left: 0;
+  right: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+  padding: 0.5rem 0.9rem;
+  background: rgba(10, 11, 15, 0.8);
+}
+.map-picked {
+  position: absolute;
+  left: 50%;
+  bottom: calc(3.2rem + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: min(420px, calc(100vw - 24px));
+  background: var(--panel-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  padding: 0.8rem 1rem;
+  z-index: 4;
+}
+.map-picked p {
+  margin: 0.2rem 0 0.7rem;
+}
+.menu-group + .menu-group {
+  border-top: 1px solid var(--line);
+  margin-top: 0.4rem;
+  padding-top: 0.4rem;
+}
+.menu-group {
+  display: flex;
+  flex-direction: column;
+}
+.menu-group.own .menu-item {
+  font-size: 1rem;
+  font-family: var(--sans);
+}
+.menu-title {
+  margin: 0.2rem 0.9rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.menu-sheet .menu {
+  margin: 0;
+}
+/* A phone on its side: all of it at once, in two columns. */
+@media (max-height: 480px) and (min-width: 640px) {
+  .menu-sheet .menu {
+    display: block;
+    columns: 2;
+    column-gap: 1.4rem;
+    max-width: none;
+  }
+  .menu-sheet .menu-group {
+    break-inside: avoid;
+  }
+}
+
+/* The menu and every place: the whole screen, nothing under it showing, at once. */
+.modal-back.cover {
+  background: var(--bg);
+  backdrop-filter: none;
+  padding: 0;
+  animation: none;
+  place-items: stretch center;
+}
+.cover .modal {
+  width: 100%;
+  max-height: 100vh;
+  max-height: 100dvh;
+  background: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.cover .modal-body {
+  width: min(900px, 100%);
+  margin: 0 auto;
+}
+/* What failed, over every screen until it's dealt with. */
+.app .contents > .problems {
+  position: fixed;
+  top: calc(10px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(560px, calc(100vw - 124px));
+  z-index: 36;
+}
+.problem {
+  background: var(--panel-solid);
+  border: 1px solid var(--bad);
+  border-radius: var(--r);
+  padding: 0.7rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.problem[data-stopped="false"] {
+  border-color: var(--warn);
+}
+.problem p {
+  margin: 0;
+}
+.problem-why {
+  max-height: 6.5em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--bad);
+  font-size: 0.88rem;
+}
+.problem[data-stopped="false"] .problem-why {
+  color: var(--warn);
+}
+.queue-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+@media (max-width: 560px) {
+  .app .contents > .problems {
+    top: calc(60px + env(safe-area-inset-top));
+    width: calc(100vw - 20px);
+  }
+}
+
+/* A chat: the live picture, the messages (as wide as the screen, no bubbles), the box. */
+.chat {
+  height: 100%;
+  position: relative;
+  max-width: 46rem;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+/* The menu's button a little smaller here: the picture and the messages get the room. */
+.app:has(.chat) .menu-button {
+  top: calc(4px + env(safe-area-inset-top));
+  left: calc(4px + env(safe-area-inset-left));
+  width: 38px;
+  height: 38px;
+}
+.chat-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  font-size: 1.1rem;
+  line-height: 1;
+}
+.tool {
+  padding: 0.35em 0.7em;
+  font-size: 0.85rem;
+  min-height: 36px;
+}
+.live {
+  flex: none;
+  position: relative;
+  display: grid;
+  place-items: center;
+  background: #000;
+  min-height: calc(46px + env(safe-area-inset-top));
+}
+.live img,
+.live video {
+  display: block;
+  width: 100%;
+  object-fit: contain;
+  max-height: calc(var(--live-h, 44) * 1vh);
+  max-height: calc(var(--live-h, 44) * 1dvh);
+  animation: live-in 0.5s ease;
+}
+.live img {
+  cursor: zoom-in;
+}
+/* Between the picture and the messages: drag it. */
+.live-edge {
+  flex: none;
+  position: relative;
+  z-index: 1;
+  height: 2px;
+  background: var(--accent);
+  cursor: row-resize;
+  touch-action: none;
+}
+/* What can be grabbed is taller than the line. */
+.live-edge::after {
+  content: "";
+  position: absolute;
+  inset: -11px 0;
+}
+.live-edge::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: calc(50% - 22px);
+  width: 44px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+@keyframes live-in {
+  from {
+    opacity: 0.2;
+  }
+}
+.live > .chat-ring {
+  position: absolute;
+  top: calc(4px + env(safe-area-inset-top));
+  right: calc(4px + env(safe-area-inset-right));
+}
+.chat-ring {
+  --p: 0%;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  font-size: 0.72rem;
+  color: var(--text);
+  background:
+    radial-gradient(closest-side, rgba(12, 14, 19, 0.94) 76%, transparent 78%),
+    conic-gradient(var(--accent) var(--p), rgba(255, 255, 255, 0.22) 0);
+}
+.chat-ring.unknown {
+  --p: 25%;
+  animation: turn 1.4s linear infinite;
+}
+.chat-ring.failed {
+  --p: 100%;
+  color: var(--bad);
+  font-size: 1rem;
+}
+@keyframes turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.chat-log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.5rem 0.8rem 0.8rem;
+}
+/* With no picture above, the first of them starts below the menu's button, which lies over
+   the rest. */
+.chat:not(:has(.live)) > .chat-log {
+  padding-top: calc(48px + env(safe-area-inset-top));
+}
+.chat-earlier {
+  text-align: center;
+}
+.turn {
+  padding: 0.12rem 0.3rem;
+  border-radius: 6px;
+  transition: background 0.5s;
+}
+.turn.found {
+  background: var(--accent-soft);
+}
+.turn.mine {
+  margin: 0.35rem 0;
+  padding-left: 14%;
+  text-align: right;
+}
+.turn.mine .msg p {
+  display: inline-block;
+  text-align: left;
+  padding-right: 0.6rem;
+  border-right: 2px solid var(--accent);
+}
+.msg p {
+  margin: 0.08rem 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg em,
+.chat-chip em {
+  color: var(--muted);
+}
+.msg.around p {
+  color: var(--muted);
+  font-style: italic;
+}
+.who {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.face {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: top;
+}
+.hear {
+  font-size: 0.9rem;
+}
+.chat-event {
+  text-align: center;
+}
+.turn-tools {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.turn.mine .turn-tools {
+  justify-content: flex-end;
+}
+/* What was sent, small in its place: it's shown in the main one. */
+.shot {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0.2rem 0;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.shot-thumb {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  background: #000;
+}
+.shot-thumb > * {
+  grid-area: 1 / 1;
+}
+.shot-thumb img,
+.shot-thumb video {
+  display: block;
+  height: 72px;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+.shot > .chat-ring {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+.shot.in-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.6rem;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--line);
+}
+.shot.in-line > .chat-ring {
+  position: static;
+}
+.shot.failed {
+  color: var(--bad);
+  overflow-wrap: anywhere;
+}
+.chat-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.3rem 0.4rem calc(0.3rem + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+}
+.suggest {
+  display: flex;
+  gap: 0.4rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.suggest:empty {
+  display: none;
+}
+.chat-chip {
+  flex: none;
+  max-width: 85%;
+  padding: 0.2em 0.7em;
+  border-radius: 1.2em;
+  font-size: 0.88rem;
+  text-align: left;
+}
+.say-row {
+  align-items: flex-end;
+  gap: 0.3rem;
+}
+.say-row > .chat-icon {
+  margin-bottom: 2px;
+}
+.say-box {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.say-box > .chat-icon {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 34px;
+  height: 34px;
+}
+.say-box > .say-clear {
+  right: 40px;
+  font-size: 0.85rem;
+  color: var(--muted);
+  background: none;
+  border: none;
+}
+.say-box > textarea:placeholder-shown ~ .say-clear {
+  display: none;
+}
+.say-row textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 42px;
+  padding: 0.5rem 46px 0.5rem 0.7rem;
+  max-height: 35dvh;
+  resize: none;
+  /* (Under 16px a phone zooms in on it.) */
+  font-size: 16px;
+}
+.say-row textarea:not(:placeholder-shown) {
+  padding-right: 78px;
+}
+.chat-foot input[name="do"] {
+  font-size: 16px;
+  font-style: italic;
+}
+.chat-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.chat-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.8rem 0;
+}
+.chat-row {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  min-width: 0;
+}
+.chat-row-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+.chat-row-last {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 4px;
+}
+.album-item {
+  position: relative;
+  aspect-ratio: 1;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 4px;
+}
+.album-item img,
+.album-item video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.album-item.off {
+  opacity: 0.5;
+}
+.album-play {
+  position: relative;
+  text-shadow: 0 0 6px #000;
+}
+.chat-media {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  padding: 0.6rem 0.6rem calc(0.6rem + env(safe-area-inset-bottom));
+  background: rgba(0, 0, 0, 0.94);
+}
+.chat-media img,
+.chat-media video {
+  min-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+/* A phone on its side: the picture beside the messages. */
+@media (max-height: 520px) and (min-width: 640px) {
+  .chat {
+    max-width: none;
+  }
+  .chat:has(.live) {
+    display: grid;
+    grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .live {
+    grid-area: 1 / 1 / 3 / 2;
+  }
+  .live img,
+  .live video {
+    max-height: 100dvh;
+  }
+  .live-edge {
+    display: none;
+  }
+  .chat:has(.live) > .chat-log {
+    grid-area: 1 / 2;
+  }
+  .chat:has(.live) > .chat-foot {
+    grid-area: 2 / 2;
+  }
+}
+.menu-open #toasts {
+  display: none;
+}
+/* (The ring lies to its right.) */
+.live.empty > span.muted {
+  justify-self: start;
+  margin-left: calc(52px + env(safe-area-inset-left));
+  max-width: calc(100% - 100px);
 }

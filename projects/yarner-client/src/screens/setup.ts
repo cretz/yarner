@@ -19,7 +19,8 @@ import {
   type Voice,
 } from "../api.ts";
 import type { Nav } from "../main.ts";
-import { authorPlay, openNewFromSetup } from "./home.ts";
+import { onScreen, pageBar } from "../menu.ts";
+import { authorPlay } from "./home.ts";
 import type { Editor, Source } from "../source.ts";
 import {
   action,
@@ -67,13 +68,14 @@ export type ModelField = [keyof Settings, string, (m: ModelCaps) => boolean];
 /** A story's model settings. */
 const STORY_MODELS: ModelField[] = [
   ["text_model", "Text model", (m) => m.kind === "text"],
-  ["image_model", "Picture model", (m) => m.kind === "image"],
+  // (Not one that needs a reference: these pictures have none.)
+  ["image_model", "Picture model", (m) => m.kind === "image" && !m.min_refs],
   [
     "image_edit_model",
     "Picture model with references",
     (m) => m.kind === "image" && m.max_refs > 0,
   ],
-  ["video_model", "Video model", (m) => m.kind === "video"],
+  ["video_model", "Video model", (m) => m.kind === "video" && !m.min_refs],
   ["video_ref_model", "Video model with references", (m) => m.kind === "video" && m.max_refs > 0],
   [
     "voice_model",
@@ -136,49 +138,35 @@ export function setupScreen(src: Source, nav: Nav): Node {
 
   const play = async () => {
     await saveSetup();
-    // Started from the setup: the author, in their place, with the editing tools.
-    nav.go({ to: "play", play: await authorPlay(src), edit: true });
+    // Started from the setup: the author, in their place.
+    nav.go({ to: "play", play: await authorPlay(src) });
   };
 
+  onScreen({ leave: saveSetup });
+  const bar = pageBar(
+    src,
+    nav,
+    "story",
+    "Setup",
+    action("Start the story", play, { class: "primary", name: "start" }),
+  );
   return h(
     "div",
-    { class: "page setup" },
+    { class: "place" },
+    bar,
     h(
-      "header",
-      { class: "page-head" },
-      action("‹ Story home", async () => (await saveSetup(), nav.go({ to: "home" })), {
-        class: "link",
-      }),
-      h("h1", null, "Setup"),
-      h("span", { class: "grow" }),
-      h(
-        "button",
-        {
-          class: "link",
-          name: "new-from-setup",
-          title: "Start over in a new story with this setup (this one stays)",
-          onClick: () =>
-            saveSetup().then(
-              () => openNewFromSetup(src, nav, info()?.title ?? "", "story"),
-              (e: Error) => toast(e.message, "error"),
-            ),
-        },
-        "New story from this setup",
-      ),
-      action(() => (info()?.started ? "Play" : "Start the story"), play, {
-        class: "primary",
-        name: "start",
-      }),
+      "div",
+      { class: "page setup" },
+      pausedBanner(),
+      () => {
+        const i = info();
+        return i ? untrack(() => titleField(ed, i)) : null;
+      },
+      // Set the story up, start it running in the background and go: all from here.
+      storyKeep(ed, () => src.info(), saveSetup),
+      () => (setup() ? null : h("p", { class: "muted" }, "Loading...")),
+      when(setup, () => body(ed, src, setup as Signal<SetupView>, reload)),
     ),
-    pausedBanner(),
-    () => {
-      const i = info();
-      return i ? untrack(() => titleField(ed, i)) : null;
-    },
-    // Set the story up, start it running in the background and go: all from here.
-    storyKeep(ed, () => src.info(), saveSetup),
-    () => (setup() ? null : h("p", { class: "muted" }, "Loading...")),
-    when(setup, () => body(ed, src, setup as Signal<SetupView>, reload)),
   );
 }
 
@@ -273,20 +261,28 @@ export function directionsCard(
   const directionIds = computed(() =>
     setup()
       .prompts.map((p) => p.id)
-      .filter((id) => !["story", "style", "media"].includes(id) && !id.startsWith("here:"))
+      .filter(
+        (id) =>
+          !["story", "style", "media", "you", "you_name"].includes(id) && !id.startsWith("here:"),
+      )
       .join("\n"),
   );
   const added = signal<string[]>([]);
+  // As one string: a new direction getting saved changes nothing here, so what's being typed
+  // stays as it is.
+  const shown = computed(() =>
+    [
+      ...directionIds().split("\n").filter(Boolean),
+      ...added().filter((x) => !directionIds().includes(x)),
+    ].join("\n"),
+  );
   return h(
     "section",
     { class: "card" },
     h("h2", null, "Extra direction"),
     h("p", { class: "muted small" }, words.about),
     () => {
-      const ids = [
-        ...directionIds().split("\n").filter(Boolean),
-        ...added().filter((x) => !directionIds().includes(x)),
-      ];
+      const ids = shown().split("\n").filter(Boolean);
       return untrack(() =>
         ids.map((id) =>
           promptField(
@@ -297,7 +293,8 @@ export function directionsCard(
             words.example,
             // An empty direction is no direction: removing one saves it empty (from here).
             async () => {
-              if (promptText(id).trim()) await ed.setPrompt(id, "", null, "from_here");
+              // (Always: one just saved may not be in the setup as last read.)
+              await ed.setPrompt(id, "", null, "from_here");
               added.update((a) => a.filter((x) => x !== id));
               await reload();
             },
@@ -1142,7 +1139,11 @@ export function modelPickers(f: SettingsForm, fields: ModelField[]): Child[] {
             // What's used now, even if this generator doesn't have it.
             list.some((m) => m.id === current)
               ? null
-              : h("option", { value: current, selected: true }, `${current} (not available)`),
+              : h(
+                  "option",
+                  { value: current, selected: true },
+                  `${current} (${models().some((m) => m.id === current) ? "can't do this: it needs a reference picture" : "not available"})`,
+                ),
             list.map((m) =>
               h(
                 "option",

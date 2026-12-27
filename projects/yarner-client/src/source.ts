@@ -13,6 +13,8 @@ import type {
   ObjectInput,
   Play,
   PlayView,
+  Problem,
+  QueueEntry,
   RadioView,
   Reaction,
   Save,
@@ -23,6 +25,7 @@ import type {
   StoryInfo,
   StoryRef,
   Voice,
+  Writing,
 } from "./api.ts";
 
 export interface Source {
@@ -65,6 +68,14 @@ export interface Source {
 }
 
 export interface Editor {
+  /** What's being made and lined up. */
+  queue(): Promise<{ jobs: QueueEntry[]; idle: boolean; writing?: Writing | null }>;
+  /** What failed and isn't dealt with yet. */
+  problems(): Promise<Problem[]>;
+  /** Try everything that failed again, with the settings as they are now. */
+  retryFailed(): Promise<void>;
+  /** Go on without what failed. */
+  goWithoutFailed(): Promise<void>;
   /** Delete the story for good (the passphrase again confirms it). */
   deleteStory(passphrase: string): Promise<void>;
   /** A new, empty story with this one's setup (this one is left as it is). */

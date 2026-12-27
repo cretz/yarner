@@ -737,12 +737,14 @@ pub fn check_plan(plan: &FilmPlan, allow: &PlanAllow) -> Option<Fix> {
     let mut found = vec![];
     let clips = plan.clips();
     let total = plan.secs();
+    // (Too short isn't the plan's to mend: it only lays out what the script has. See
+    // `short_of`.)
     let slack = LENGTH_SLACK.max(LENGTH_SLACK_SHARE * allow.longest);
-    if total < allow.shortest - slack || total > allow.longest + slack {
+    if total > allow.longest + slack {
         found.push((
             "length",
             format!(
-                "its clips add up to {} s, but the film runs {} to {} s: add, cut or lengthen clips so the story fills that, still ending with its last clip",
+                "its clips add up to {} s, but the film runs {} to {} s: cut or shorten clips so the story fits that, still ending with its last clip",
                 total.round(),
                 allow.shortest.round(),
                 allow.longest.round()
@@ -2225,7 +2227,7 @@ pub fn script_chat(graph: &Graph, parent: &[Hop], target: Option<&str>, allow: &
     let (lo, hi) = (allow.shortest.round(), allow.longest.round());
     let _ = writeln!(
         u,
-        "# NOW\nWrite the script of {}. It plays in {lo} to {hi} seconds: room for about {} spoken words in all, at most, and about {} separate things happening. The whole script is at most {} words, stage directions included: every second counts.",
+        "# NOW\nWrite the script of {}. It plays in {lo} to {hi} seconds: room for about {} spoken words in all, at most, and about {} separate things happening. The whole script is at most {} words, stage directions included: enough happens to fill the film, and every second counts. Everything the author asks for in it happens on screen, in their order.",
         if parent.is_empty() {
             "the whole film"
         } else {
@@ -2248,18 +2250,47 @@ pub fn script_chat(graph: &Graph, parent: &[Hop], target: Option<&str>, allow: &
 /// The script's second turn: its own hard editor, then written again. (A first draft sets
 /// things up and just stops; 2026-12-22, two of two got a climax and an ending this way, in
 /// half the time of one draft with reasoning.)
-pub fn edit_chat(first: &Chat, draft: &str) -> Chat {
+pub fn edit_chat(first: &Chat, draft: &str, allow: &PlanAllow) -> Chat {
     let mut history = first.history.clone();
     history.push((String::new(), first.user.clone(), draft.to_string()));
     Chat {
         system: first.system.clone(),
         sys: first.sys,
         history,
-        user: "Read your draft as a hard editor who has seen a thousand of these. First, in at most six short lines, name what is weakest: Does what is at stake come to a head on screen, and does someone do something about it that costs them or changes things (or does it only stop)? Is the ending set up by something we saw earlier, and does it surprise? Which moments are stock, or could be cut without loss? Which lines explain, or could be said by anyone? What was planted and never used? Then a line with only \"SCRIPT\", and after it the whole script again, better, in the same form and at most as long: keep what is good word for word, replace what isn't, and cut to make room for a real climax and ending.\n".into(),
+        user: format!(
+            "Read your draft as a hard editor who has seen a thousand of these. First, one short line for each thing the author asked for (every event, person, place, rule and the ending they gave), in their own words, with who does it: then what the draft has them do there, and \"as asked\", \"not as asked\" (someone else does it, or alone, or it goes another way) or \"missing\". Then, in at most six short lines, name what is weakest: Does what is at stake come to a head on screen, and does someone do something about it that costs them or changes things (or does it only stop)? Is the ending set up by something we saw earlier, and does it surprise? Which moments are stock, or could be cut without loss? Which lines explain, or could be said by anyone? What was planted and never used? Then a line with only \"SCRIPT\", and after it the whole script again, better, in the same form, at most {} words: keep what is good word for word, replace what isn't, put in everything that was missing, make everything that isn't as asked happen just as the author has it (what they asked for stands above your own ideas, their ending most of all), and make room for a real climax and ending.\n",
+            (allow.longest * SCRIPT_PER_SEC).round(),
+        ),
     }
 }
 
-/// A script as kept (`Err`: nothing to go on): after its editor's notes, when it has them.
+/// How far a plan falls short of the least the author wants (seconds), if it does.
+pub fn short_of(plan: &FilmPlan, allow: &PlanAllow) -> Option<f32> {
+    let short = allow.shortest - plan.secs();
+    // (Lengths are told and shown in whole seconds.)
+    (short.round() > 0.0).then_some(short)
+}
+
+/// A script that turned out too short once laid out: written again with more story, told how
+/// long it really runs.
+pub fn longer_chat(first: &Chat, script: &str, secs: f32, allow: &PlanAllow) -> Chat {
+    let mut history = first.history.clone();
+    history.push((String::new(), first.user.clone(), script.to_string()));
+    Chat {
+        system: first.system.clone(),
+        sys: first.sys,
+        history,
+        user: format!(
+            "Laid out in clips, that script runs {}, and the film is {} to {} long. It needs more story, not slower or longer versions of the same: something else goes wrong, is found out, tried or paid for, on the way to the same ending. Write a line with only \"SCRIPT\", and after it the whole script again with that in it, in the same form; keep what is good word for word.\n",
+            mmss(secs),
+            mmss(allow.shortest),
+            mmss(allow.longest)
+        ),
+    }
+}
+
+/// A script as kept (`Err`: nothing to go on): after its editor's
+/// notes, when it has them.
 pub fn parse_script(reply: &str) -> Result<String, String> {
     let t = reply.trim().trim_matches('`').trim();
     let mut at = 0;
@@ -2614,6 +2645,9 @@ pub struct Making {
 pub struct FilmView {
     pub clips: Vec<FilmClip>,
     pub planned_secs: f32,
+    /// The least the author wants it to run (seconds), when it's planned shorter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_of: Option<f32>,
     /// Seconds from the start that can be watched straight through (made, in order).
     pub made_secs: f32,
     /// It has its last clip.
@@ -2712,6 +2746,10 @@ pub fn film_view(graph: &Graph, path: &[Hop]) -> FilmView {
     FilmView {
         clips,
         planned_secs: planned.unwrap_or_else(|| res.settings().movie_secs().1),
+        short_of: planned
+            .map(|p| (p, res.settings().movie_secs().0))
+            .filter(|(p, least)| (least - p).round() > 0.0)
+            .map(|(_, least)| least),
         made_secs: made,
         ended,
         unpictured: unpictured(graph, &[]),
@@ -2783,7 +2821,7 @@ mod tests {
         assert_eq!(check_plan(&ok, &pa(2)), None);
         // Short of the film: it ends too soon.
         let short = plan(vec![(5.0, Cut), (5.0, Cut)]);
-        assert_eq!(check_plan(&short, &pa(2)).unwrap().kinds, vec!["length"]);
+        assert!(short_of(&short, &pa(2)).is_some());
         // A take longer than allowed, and a first clip that continues.
         let long = plan(vec![(10.0, Continue), (10.0, Continue), (10.0, Continue)]);
         assert_eq!(
@@ -3211,7 +3249,10 @@ mod tests {
                     seg_start: false,
                     kept_going: false,
                     arc: None,
+                    outline: None,
                     arc_chat: None,
+                    script: None,
+                    moment: vec![],
                     back: None,
                     clip: clip.then(Clip::default),
                     took_secs: None,

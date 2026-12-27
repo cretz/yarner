@@ -26,6 +26,20 @@ const pageErrors: string[] = [];
 const PASS = "e2e passphrase";
 const TITLE = "The Lighthouse";
 
+/** An entry of the menu (its button is on every screen and place). */
+async function fromMenu(page: Page, entry: string) {
+  // (A place open over a screen has its own button: the last one is on top.)
+  await page.locator("button[name=menu]").last().click();
+  await page.click(`.menu-sheet .menu-item:text-is("${entry}")`);
+}
+
+async function toHome(page: Page) {
+  await page.locator("button[name=menu]").last().click();
+  await page.click('.menu-sheet .menu-item[name="home"]');
+  await page.waitForSelector(".home-card .story-title");
+  await page.waitForSelector(".menu-sheet", { state: "detached" });
+}
+
 /** A small solid-color PNG for the uploaded reference picture. */
 function png(w: number, h: number, rgb: [number, number, number]): Buffer {
   const chunk = (type: string, body: Buffer) => {
@@ -479,6 +493,38 @@ async function main() {
       },
     );
 
+    await check("nothing is written before Start, wherever you go", page, async () => {
+      const made = () =>
+        page.evaluate(async () => {
+          const h = sessionStorage.getItem("yarner.handle");
+          return (await (await fetch(`/api/s/${h}`)).json()) as {
+            started: boolean;
+            plays: unknown[];
+          };
+        });
+      await fromMenu(page, "Being made");
+      await page.waitForSelector(".queue-panel");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(".modal-back", { state: "detached" });
+      await fromMenu(page, "Preferences");
+      await page.waitForSelector('.cover h2:has-text("Preferences")');
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(".modal-back", { state: "detached" });
+      await toHome(page);
+      await page.click("button[name=menu]");
+      await page.waitForSelector(".menu-sheet .menu-item");
+      // The same list as ever: what needs a story under way waits for it.
+      for (const x of ["Back to the story", "Edit", "Map", "Steer"])
+        await page.waitForSelector(`.menu-sheet .menu-item:text-is("${x}")[disabled]`);
+      await page.keyboard.press("Escape");
+      await fromMenu(page, "Setup");
+      await page.waitForSelector("button[name=start]");
+      await page.waitForTimeout(500);
+      const i = await made();
+      assert.equal(i.started, false);
+      assert.equal(i.plays.length, 0);
+    });
+
     await check("start playing", page, async () => {
       await page.click("button[name=start]");
       await page.waitForSelector(".play");
@@ -629,8 +675,85 @@ async function main() {
       );
     });
 
+    await check("what failed stays on screen until it's dealt with", page, async () => {
+      let problems: unknown[] = [1, 2].map((n) => ({
+        what: "picture",
+        media: `m${n}`,
+        why: "needs 1 to 3 input images",
+        stopped: true,
+      }));
+      const asked: string[] = [];
+      await page.route("**/problems", (r) => r.fulfill({ json: { problems } }));
+      await page.route("**/problems/*", (r) => {
+        asked.push(r.request().url().split("/").pop()!);
+        problems = [];
+        return r.fulfill({ json: {} });
+      });
+      // On every screen, the story's and its home alike.
+      await toHome(page);
+      await page.waitForSelector('.problem:has-text("2 pictures couldn\'t be made")');
+      await page.click('.menu-item:text-is("Continue")');
+      await page.waitForSelector('.problem:has-text("needs 1 to 3 input images")');
+      // It doesn't go away by itself.
+      await page.waitForTimeout(5500);
+      assert.equal(await page.locator(".problem").count(), 1);
+      if (shots) await page.screenshot({ path: join(shots, "problem.png") });
+      await page.click("button[name=problems-retry]");
+      await page.waitForSelector(".problem", { state: "detached" });
+      assert.deepEqual(asked, ["retry"]);
+      await page.unroute("**/problems");
+      await page.unroute("**/problems/*");
+    });
+
+    await check("every place leads out to the game, whatever was open before", page, async () => {
+      const inGame = async () => {
+        await page.waitForSelector(".cover, .map, .edit-panel, .place", { state: "detached" });
+        await page.waitForSelector(".play .dialog");
+      };
+      const bar = (name: string) => page.waitForSelector(`.place-bar h2:text-is("${name}")`);
+      // One after another from the menu, then out: the game, not the place before.
+      for (const chain of [
+        ["Edit", "Map"],
+        ["Setup", "Being made"],
+        ["Map", "Edit"],
+        ["Story home", "Preferences", "Setup"],
+      ]) {
+        for (const x of chain) {
+          await fromMenu(page, x);
+          await bar(x);
+          await page.waitForSelector(".menu-sheet", { state: "detached" });
+        }
+        await page.locator(".place-bar .close").last().click();
+        await inGame();
+      }
+      // The browser's own way back closes what's open too.
+      await fromMenu(page, "Preferences");
+      await bar("Preferences");
+      await page.goBack();
+      await inGame();
+      // Nothing of the game shows under the menu, from the moment it opens.
+      await page.click("button[name=menu]");
+      const cover = page.locator(".cover");
+      const solid = await cover.evaluate((e) => {
+        const s = getComputedStyle(e);
+        const r = e.getBoundingClientRect();
+        return {
+          color: s.backgroundColor,
+          opacity: s.opacity,
+          whole: r.width >= innerWidth && r.height >= innerHeight,
+        };
+      });
+      assert.deepEqual(solid, { color: "rgb(8, 9, 12)", opacity: "1", whole: true });
+      if (shots) {
+        await page.waitForSelector(".menu-sheet .menu-item");
+        await page.screenshot({ path: join(shots, "menu.png") });
+      }
+      await page.keyboard.press("Escape");
+      await inGame();
+    });
+
     await check("prefs persist through the API", page, async () => {
-      await page.click('.quick button:has-text("Prefs")');
+      await fromMenu(page, "Preferences");
       await page.locator("input[name=skip_unseen]").check();
       await page.keyboard.press("Escape");
       const handle = await page.evaluate(() => sessionStorage.getItem("yarner.handle"));
@@ -679,7 +802,7 @@ async function main() {
         await page.waitForTimeout(100);
       }
       await page.keyboard.press("m");
-      await page.waitForSelector('.map[data-mode="play"]');
+      await page.waitForSelector(".map");
       await page.waitForFunction(() => {
         const c = document.querySelector(".map-canvas") as unknown as {
           yarnerNodes?: () => unknown[];
@@ -715,6 +838,8 @@ async function main() {
       }
       assert.ok(target, "a beat on the path should be on screen");
       await page.mouse.click(target.x, target.y);
+      if (shots) await page.screenshot({ path: join(shots, "map-picked.png") });
+      await page.click("button[name=map-go]");
       await page.waitForSelector(".map", { state: "detached" });
       await page.waitForFunction(
         (id) => document.querySelector(".play")?.getAttribute("data-beat") === id,
@@ -774,9 +899,15 @@ async function main() {
       assert.ok(box && box.x <= 0 && box.y <= 0 && box.width >= 1280 && box.height >= 720);
       await page.click('.edit-tabs [data-tab="setup"]');
       await page.waitForSelector('.edit-panel .card[data-prompt="story"]');
-      // The queue tab says how writing has gone (pushed with the queue ticks).
-      await page.click('.edit-tabs [data-tab="queue"]');
-      await page.waitForSelector(".edit-panel [data-writing]");
+      // What's being made is in the menu, from here too; it says how writing has gone
+      // (pushed with the queue ticks).
+      await fromMenu(page, "Being made");
+      await page.waitForSelector(".queue-panel [data-writing]");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(".queue-panel", { state: "detached" });
+      // (Closed: back at the game, not in the editor it was opened from.)
+      await page.waitForSelector(".edit-panel", { state: "detached" });
+      await page.keyboard.press("e");
       await page.click('.edit-tabs [data-tab="screen"]');
       const epoch = Number(await attr(page, "data-epoch"));
       await page.click(".edit-panel button[name=redo]");
@@ -936,7 +1067,13 @@ async function main() {
 
     await check("map in edit mode: jump anywhere", page, async () => {
       await page.keyboard.press("m");
-      await page.waitForSelector('.map[data-mode="edit"]');
+      await page.waitForSelector(".map");
+      // One switch, which stays as it was put.
+      await page.check("input[name=map-all]");
+      await page.locator(".place-bar .close").last().click();
+      await page.waitForSelector(".map", { state: "detached" });
+      await fromMenu(page, "Map");
+      assert.equal(await page.isChecked("input[name=map-all]"), true);
       await page.waitForFunction(() => {
         const c = document.querySelector(".map-canvas") as unknown as {
           yarnerNodes?: () => unknown[];
@@ -960,18 +1097,21 @@ async function main() {
       );
       assert.ok(target, "a beat off the path should be on screen");
       await page.mouse.click(target.x, target.y);
+      // Straight to editing it, from the map.
+      await page.click("button[name=map-edit]");
       await page.waitForSelector(".map", { state: "detached" });
       await page.waitForFunction(
         (id) => document.querySelector(".play")?.getAttribute("data-beat") === id,
         target.id,
       );
+      await page.waitForSelector(".edit-panel");
       await page.keyboard.press("e");
       await page.waitForSelector(".edit-panel", { state: "detached" });
     });
 
     let bundle = "";
     await check("export", page, async () => {
-      await page.click('.quick button:has-text("Home")');
+      await toHome(page);
       await page.waitForSelector(".home-card .story-title");
       await page.click('.menu-item:has-text("Export")');
       await page.fill("input[name=export-passphrase]", "bundle passphrase");
@@ -988,7 +1128,7 @@ async function main() {
 
     await check("lock and import the bundle", page, async () => {
       await page.keyboard.press("Escape");
-      await page.click('.menu-item:has-text("Lock")');
+      await fromMenu(page, "Lock");
       await page.waitForSelector(".title-screen");
       await page.click('[data-tab="import"]');
       await page.setInputFiles("input[name=bundle]", bundle);
@@ -1046,7 +1186,7 @@ async function main() {
       await page.click('.quick button:has-text("History")');
       await page.waitForSelector('.history .chose:has-text("I climb onto the roof")');
       await page.keyboard.press("Escape");
-      await page.click('.quick button:has-text("Home")');
+      await toHome(page);
       await page.waitForSelector(".home-card .story-title");
     });
 
@@ -1094,13 +1234,13 @@ async function main() {
         } finally {
           await page.setViewportSize({ width: 1280, height: 720 });
         }
-        await page.click('.quick button:has-text("Home")');
+        await toHome(page);
         await page.waitForSelector(".home-card .story-title");
       },
     );
 
     await check("the story list is home, and stays put on a refresh", page, async () => {
-      await page.click('.home-card button:has-text("All stories")');
+      await fromMenu(page, "All stories and movies");
       await page.waitForSelector(".title-screen .story-pick");
       await page.reload();
       await page.waitForSelector(".title-screen .story-pick");
@@ -1156,7 +1296,7 @@ async function main() {
       const beat = await attr(page, "data-beat");
       const line = await attr(page, "data-line");
       const was = `depth ${await attr(page, "data-depth")} next ${await attr(page, "data-next")}`;
-      await page.click('.quick button:has-text("Home")');
+      await toHome(page);
       await page.waitForSelector('.menu-item:text-is("Start over")');
       await page.click('.menu-item:text-is("Continue")');
       await page.waitForFunction(() => document.querySelector(".play")?.getAttribute("data-beat"));
@@ -1167,18 +1307,18 @@ async function main() {
         );
       assert.equal(await attr(page, "data-beat"), beat, `left at ${was}, back at ${now}`);
       assert.equal(await attr(page, "data-line"), line);
-      await page.click('.quick button:has-text("Home")');
+      await toHome(page);
       await page.waitForSelector(".home-card .story-title");
     });
 
     await check("keep generating: start and stop a block from Setup", page, async () => {
-      await page.click('.menu-item:has-text("Setup")');
+      await fromMenu(page, "Setup");
       await page.selectOption('select[name="keep-hours"]', "2");
       await page.click('button[name="keep-start"]');
       await page.waitForSelector('.keep-state:has-text("left")');
       await page.click('button[name="keep-stop"]');
       await page.waitForSelector('.keep-state:has-text("Keep generating")');
-      await page.click('button:has-text("Story home")');
+      await toHome(page);
       await page.waitForSelector(".home-card .story-title");
     });
 
@@ -1217,26 +1357,29 @@ async function main() {
         // Nothing played in it yet.
         assert.match(await page.locator('button[name="start"]').innerText(), /Start the story/);
         // Back to the original, which is as it was.
-        await page.click('button:has-text("Story home")');
-        await page.click('.menu-item:has-text("All stories")');
+        await toHome(page);
+        await fromMenu(page, "All stories and movies");
         await page.click(`.title-screen .story-pick:has-text("${TITLE}")`);
         await page.waitForSelector(".home-card .story-title");
         assert.equal(await page.locator(".home-card .story-title").innerText(), TITLE);
       },
     );
 
-    await check("Load from the story home keeps the editing tools", page, async () => {
-      await page.click('.menu-item:has-text("Play & edit")');
+    await check("Load from the story home, and Edit from there", page, async () => {
+      await fromMenu(page, "Edit");
+      await page.waitForSelector(".edit-panel");
       await page.waitForFunction(() => document.querySelector(".play")?.getAttribute("data-beat"));
+      await page.click(".edit-panel .close");
       await page.click('.quick button:has-text("Save")');
       await page.click('.save-slot[data-slot="2"] .save-open');
       await page.waitForSelector('.toast:has-text("Saved")');
-      await page.click('.quick button:has-text("Home")');
+      await toHome(page);
       await page.click('.menu-item:text-is("Load")');
       await page.click('.save-slot[data-slot="2"] .save-open');
       await page.waitForFunction(() => document.querySelector(".play")?.getAttribute("data-beat"));
-      await page.locator('.quick button:has-text("Edit")').waitFor();
-      await page.click('.quick button:has-text("Home")');
+      await fromMenu(page, "Edit");
+      await page.waitForSelector(".edit-panel");
+      await toHome(page);
       await page.waitForSelector(".home-card .story-title");
     });
 
@@ -1260,6 +1403,7 @@ async function main() {
     // A movie: its own thing (not a story), made whole in the background, watched as one film.
     const MOVIE = "Night Ferry";
     const RADIO = "Night Radio";
+    const CHAT = "Power Cut";
     let movieBundle = "";
     const movieApi = async (method: string, path: string, body?: unknown, type?: string) =>
       page.evaluate(
@@ -1283,7 +1427,7 @@ async function main() {
       );
 
     await check("a movie needs a picture of each one in it before it starts", page, async () => {
-      await page.click('.menu-item:has-text("All stories")');
+      await fromMenu(page, "All stories and movies");
       await page.click('[data-tab="new"]');
       await page.click('.kind-option[name="kind-movie"]');
       await page.fill("input[name=title]", MOVIE);
@@ -1424,7 +1568,7 @@ async function main() {
       "a movie's clip is edited from the player: its prompt, filmed again",
       page,
       async () => {
-        await page.click('.film-hud button[name="film-edit"]');
+        await fromMenu(page, "Edit");
         await page.waitForSelector('.edit-panel [data-tab="screen"]:has-text("This clip")');
         await page.click('.edit-panel [data-tab="screen"]');
         await page.waitForSelector('.edit-panel .media-about[data-about="prompt"]');
@@ -1441,30 +1585,33 @@ Slow push in.`);
         await page.click('.edit-panel [data-tab="setup"]');
         await page.waitForSelector('.edit-panel [data-prompt="story"]');
         assert.equal(await page.locator('.edit-panel [data-prompt="media"]').count(), 0);
-        await page.click('.edit-panel [data-tab="queue"]');
-        await page.waitForSelector('.edit-panel [data-pane="queue"] .keep');
-        await page.click(".edit-panel .close");
+        await fromMenu(page, "Being made");
+        await page.waitForSelector(".queue-panel .keep");
+        await page.keyboard.press("Escape");
+        // Out of there is the film, not the editing.
+        await page.waitForSelector(".queue-panel", { state: "detached" });
         await page.waitForSelector(".edit-panel", { state: "detached" });
       },
     );
 
     await check("a movie downloads as one mp4", page, async () => {
+      await toHome(page);
       const [download] = await Promise.all([
         page.waitForEvent("download"),
-        page.click('.film-hud a:has-text("Download")'),
+        page.click(".home-card a[name=download]"),
       ]);
       const out = join(data, "movie.mp4");
       await download.saveAs(out);
       const bytes = readFileSync(out);
       assert.equal(bytes.subarray(4, 8).toString("latin1"), "ftyp");
       assert.ok(bytes.length > 1000, `${bytes.length} bytes`);
-      await page.click('.film-hud button:has-text("Back")');
       await page.waitForSelector(".home-card .story-title");
       // A movie's own home: how much is made, watching, no story things (saves, playing).
       await page.waitForSelector('.home-card [name=made]:has-text("clips")');
-      await page.waitForSelector('.menu-item:has-text("Watch the movie")');
+      await page.waitForSelector('.menu-item:has-text("Continue watching")');
+      await page.waitForSelector('.menu-item:has-text("Watch from the start")');
       await page.waitForSelector('.menu-item:has-text("Delete movie")');
-      for (const story of ["Load", "Play & edit", "Start over", "New story from this setup"])
+      for (const story of ["Load", "Start over", "New story from this setup"])
         assert.equal(await page.locator(`.menu-item:text-is("${story}")`).count(), 0, story);
     });
 
@@ -1485,7 +1632,7 @@ Slow push in.`);
       "a radio station: songs, a reaction before moving on, requests, the library",
       page,
       async () => {
-        await page.click('.menu-item:has-text("All stories")');
+        await fromMenu(page, "All stories and movies");
         await page.click('[data-tab="new"]');
         await page.click('.kind-option[name="kind-radio"]');
         await page.fill("input[name=title]", RADIO);
@@ -1498,7 +1645,7 @@ Slow push in.`);
         await page.waitForSelector(
           '.prompt-field:has(textarea[name=prompt-story]) .save-state:has-text("Saved")',
         );
-        await page.click('.setup-top button:has-text("Listen")');
+        await page.click('.place-bar button:has-text("Listen")');
         // The first song, once made.
         await page.click("button.next-song");
         await page.waitForSelector(".now-playing h1.song-title", { timeout: 60_000 });
@@ -1557,8 +1704,181 @@ Slow push in.`);
           picked,
         );
         await page.click('.library-top button:has-text("Close")');
-        await page.click('.radio-top button:has-text("Station")');
+        await toHome(page);
         await page.waitForSelector('.home-card .menu-item:text-is("Listen")');
+      },
+    );
+
+    await check(
+      "a chat: a group in person, the live picture, a picture asked for, undo, the album",
+      page,
+      async () => {
+        await fromMenu(page, "All stories and movies");
+        await page.click('[data-tab="new"]');
+        await page.click('.kind-option[name="kind-chat"]');
+        await page.fill("input[name=title]", CHAT);
+        await page.fill("input[name=new-passphrase]", "chat passphrase");
+        await page.fill("input[name=confirm]", "chat passphrase");
+        await page.click('button:has-text("Create chat scenario")');
+        await page.fill("textarea[name=prompt-story]", "The lights went out in the stairwell.");
+        await page.fill("textarea[name=prompt-you_name]", "Sam");
+        for (const name of ["Ottoline", "Piet"]) {
+          await page.fill("input[name=new-object-name]", name);
+          await page.fill("textarea[name=new-object-description]", "Lives upstairs.");
+          await page.click('.new-object button:has-text("Add")');
+          await page.waitForFunction(
+            (n) =>
+              [...document.querySelectorAll<HTMLInputElement>("input[name=object-name]")].some(
+                (x) => x.value === n,
+              ),
+            name,
+          );
+        }
+        await page.click("button[name=style-in_person]");
+        await page.click("button[name=start]");
+        // They write first, and the first live picture comes.
+        await page.waitForSelector(".turn .msg");
+        await page.waitForSelector(".live img[data-live]");
+        // Something done and said in one message.
+        await page.click("button[name=tools]");
+        await page.click("button[name=doing]");
+        const typing: import("playwright").WebSocket[] = [];
+        page.on("websocket", (w) => {
+          if (w.url().endsWith("/typing")) typing.push(w);
+        });
+        await page.fill("input[name=do]", "lights a candle");
+        await page.fill("textarea[name=say]", "Hello everyone");
+        // While something is being typed, the server is told (nothing starts then). (From the
+        // one box to the other it's told anew.)
+        await page.waitForTimeout(500);
+        assert.equal(typing.filter((w) => !w.isClosed()).length, 1, "the typing socket is open");
+        await page.click("button[name=send]");
+        await page.waitForSelector('.turn.mine em:has-text("lights a candle")');
+        assert.equal(typing.filter((w) => !w.isClosed()).length, 0, "and closed once it's sent");
+        await page.waitForSelector('.turn.mine em:has-text("lights a candle")');
+        await page.waitForSelector('.turn .who:has-text("Piet")');
+        // A suggested reply goes in the box, to change or send.
+        await page.click(".chat-chip >> nth=1");
+        assert.equal(await page.inputValue("textarea[name=say]"), "Really?");
+        await page.click("button[name=clear]");
+        assert.equal(await page.inputValue("textarea[name=say]"), "");
+        await page.click(".chat-chip >> nth=1");
+        await page.click("button[name=tools]");
+        await page.click("button[name=want-image]");
+        await page.click("button[name=send]");
+        await page.waitForSelector(".shot img");
+        assert.equal(await page.locator(".turn.mine").count(), 2);
+        // The last one made is the one in the main place.
+        const sent = await page.locator(".shot").last().getAttribute("data-media");
+        await page.waitForSelector(`.live img[data-live="${sent}"]`);
+        // Undone: it's back in the box, the picture stays in the album.
+        await page.click("button[name=tools]");
+        await page.click("button[name=undo]");
+        await page.waitForFunction(() => document.querySelectorAll(".turn.mine").length === 1);
+        assert.equal(await page.inputValue("textarea[name=say]"), "Really?");
+        await page.locator("button[name=menu]").last().click();
+        await page.click("button[name=album]");
+        await page.click('[data-album="picture"]');
+        await page.waitForSelector(".album-item.off img");
+        await page.keyboard.press("Escape");
+        await page.click("button[name=tools]");
+        await page.click("button[name=redo]");
+        await page.waitForSelector(".shot img");
+        // Another answer, the first kept beside it.
+        await page.locator(".turn .msg p").last().click();
+        await page.click("button[name=retry]");
+        await page.waitForSelector('.turn-tools:has-text("2/2")');
+        // A private note, to one of them.
+        await page.locator("button[name=menu]").last().click();
+        await page.click("button[name=people]");
+        await page.fill("textarea[name=note-text]", "You have the spare key.");
+        await page.click('button:has-text("Tell them")');
+        await page.waitForSelector('.note:has-text("spare key")');
+        await page.keyboard.press("Escape");
+        // Renamed, and the menu says neither that nor the scenario's title.
+        await page.locator("button[name=menu]").last().click();
+        await page.click("button[name=rename]");
+        await page.fill("input[name=chat-name]", "Lamp talk");
+        await page.click('.form button:text-is("Save")');
+        await page.waitForSelector("input[name=chat-name]", { state: "detached" });
+        await page.locator("button[name=menu]").last().click();
+        await page.waitForSelector(".menu-sheet button[name=rename]");
+        assert.ok(!(await page.textContent(".menu-sheet"))!.includes("Lamp talk"));
+        assert.equal(await page.locator(".menu-title").count(), 0);
+        await page.keyboard.press("Escape");
+        // Someone made on the spot is in the chat at once.
+        await page.locator("button[name=menu]").last().click();
+        await page.click("button[name=people]");
+        await page.click("button[name=someone-new]");
+        await page.fill("input[name=new-name]", "Nadia");
+        await page.fill("textarea[name=new-about]", "Runs the night bakery.");
+        await page.click("button[name=bring-in]");
+        await page.waitForSelector('.people [data-person="Nadia"]:has-text("Leaves")');
+        await page.keyboard.press("Escape");
+        await page.waitForSelector('.chat-log:has-text("Nadia joined")');
+        assert.ok(!(await page.textContent(".chat-log"))!.includes("spare key"));
+        // The menu hides all of it at once, from under a picture opened from the album too.
+        await page.locator("button[name=menu]").last().click();
+        await page.click("button[name=album]");
+        await page.click(".album-item:has(img)");
+        await page.waitForSelector(".chat-media img");
+        await page.locator("button[name=menu]").last().click();
+        await page.waitForSelector(".menu-sheet .menu-item");
+        const seen = await page.evaluate(() => {
+          const cover = document.querySelector<HTMLElement>(".modal-back.cover:has(.menu-sheet)")!;
+          const css = getComputedStyle(cover);
+          const over: string[] = [];
+          for (let x = 2; x < innerWidth; x += 20)
+            for (let y = 2; y < innerHeight; y += 20) {
+              const el = document.elementFromPoint(x, y);
+              if (!el || !cover.contains(el)) over.push(`${x},${y}`);
+            }
+          return { over, back: css.backgroundColor, opacity: css.opacity };
+        });
+        assert.deepEqual(seen, { over: [], back: "rgb(8, 9, 12)", opacity: "1" });
+        await page.click('.menu-item:has-text("Back to the chat")');
+        await page.waitForSelector(".chat-media", { state: "detached" });
+        // Found, and shown in its place.
+        await page.locator("button[name=menu]").last().click();
+        await page.click("button[name=search]");
+        await page.fill("input[name=chat-search]", "hello");
+        await page.click(".chat-rows .chat-row >> nth=-1");
+        await page.waitForSelector(".turn.found");
+        // A video of the moment, asked of nobody: it's from nobody, and goes up.
+        await page.click("button[name=tools]");
+        await page.click("button[name=video-now]");
+        await page.waitForSelector(".live video");
+        // The line under it, dragged; and all text smaller: both still so on the next visit.
+        const tall = () =>
+          page.evaluate(() => document.querySelector(".live")!.getBoundingClientRect().height);
+        const was = await tall();
+        const line = (await page.locator(".live-edge").boundingBox())!;
+        const x = line.x + line.width / 2;
+        await page.mouse.move(x, line.y + 1);
+        await page.mouse.down();
+        await page.mouse.move(x, line.y - 79, { steps: 4 });
+        await page.mouse.up();
+        assert.ok(Math.abs(was - 80 - (await tall())) < 4, `${was} to ${await tall()}`);
+        await fromMenu(page, "Text size");
+        await page.fill("input[name=text_size]", "80");
+        await page.reload();
+        await page.waitForSelector(".live video");
+        const font = () => page.evaluate(() => getComputedStyle(document.body).fontSize);
+        assert.equal(await font(), "12px");
+        assert.ok(Math.abs(was - 80 - (await tall())) < 4, "as tall as it was left");
+        // (Two numbers, nothing of the chat; as new for the checks after this one.)
+        assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), [
+          "yarner.live-height",
+          "yarner.text-size",
+        ]);
+        await page.evaluate(() => localStorage.clear());
+        await page.reload();
+        await page.waitForSelector(".turn.mine");
+        // It's on its scenario's home, and opens where it was.
+        await toHome(page);
+        await page.click(".chat-row");
+        await page.waitForSelector(".turn.mine");
+        await toHome(page);
       },
     );
 
@@ -1584,6 +1904,11 @@ Slow push in.`);
         RADIO,
         "city pop",
         "harbor at dawn",
+        CHAT,
+        "stairwell",
+        "Ottoline",
+        "candle",
+        "spare key",
       ])
         assert.ok(!diag.toLowerCase().includes(s.toLowerCase()), `diag log mentions "${s}"`);
     });
@@ -1628,7 +1953,7 @@ Slow push in.`);
       await page.evaluate(() => {
         location.hash = "#/home";
       });
-      await page.click('.menu-item:has-text("All stories")');
+      await fromMenu(page, "All stories and movies");
       await at("the open story on the list", () =>
         page.waitForSelector(`.title-screen .story-pick:has-text("${RADIO}")`),
       );
@@ -1684,7 +2009,7 @@ Slow push in.`);
         await player.click("form button[type=submit]");
         await player.waitForSelector(".home-card .story-title");
         assert.equal(await player.textContent(".story-title"), TITLE);
-        assert.equal(await player.locator('.menu-item:has-text("Setup")').count(), 0);
+        assert.equal(await player.locator('.menu-item:has-text("Delete")').count(), 0);
         await player.click('.menu-item:has-text("Start")');
         await player.waitForSelector(".play .dialog");
         let moved = 0;
@@ -1704,7 +2029,12 @@ Slow push in.`);
           } else break;
         }
         assert.ok(moved >= 2, `moved ${moved}`);
-        assert.equal(await player.locator('.quick button:has-text("Edit")').count(), 0);
+        // Nothing of the author's in its menu.
+        await player.click("button[name=menu]");
+        await player.waitForSelector(".menu-sheet .menu-item");
+        for (const x of ["Edit", "Steer", "Being made", "Setup"])
+          assert.equal(await player.locator(`.menu-item:text-is("${x}")`).count(), 0, x);
+        await player.keyboard.press("Escape");
         // Every picture on screen (if any: read as it is, not waited for) is from memory.
         const imgs = await player
           .locator(".scene img")
@@ -1740,8 +2070,7 @@ Slow push in.`);
           document.querySelectorAll(".film-bar .seg")[1]?.classList.contains("here"),
         );
         // Joining clips into one mp4 needs the server.
-        assert.equal(await player.locator('.film-hud a:has-text("Download")').count(), 0);
-        assert.equal(await player.locator('.film-hud button[name="film-edit"]').count(), 0);
+        assert.equal(await player.locator("a[name=download]").count(), 0);
       });
 
       await check("static player: nothing kept in browser storage", player, async () => {
@@ -1792,6 +2121,28 @@ Slow push in.`);
         await sp.waitForSelector(".setup");
         await sp.click("button[name=start]");
         await sp.waitForSelector(".play");
+        // Nothing made yet, on a phone held upright, the page loaded again from Setup: every
+        // place is on the menu and opens, and leads to the game (2026-12-26 alpha).
+        await sp.setViewportSize({ width: 390, height: 844 });
+        await fromMenu(sp, "Setup");
+        await sp.waitForSelector(".setup");
+        await sp.reload();
+        await sp.waitForSelector(".setup");
+        for (const x of ["Edit", "Map", "Steer", "Being made", "Preferences", "Setup"]) {
+          await fromMenu(sp, x);
+          const name = x === "Steer" ? "Steer the story" : x;
+          await sp.waitForSelector(`.place-bar h2:text-is("${name}")`);
+          await sp.waitForSelector(".menu-sheet", { state: "detached" });
+          if (x === "Edit") await sp.waitForSelector('[data-tab="screen"]');
+          if (x === "Map") {
+            const b = await sp.locator("label:has(input[name=map-all])").boundingBox();
+            assert.ok(b && b.x >= 0 && b.x + b.width <= 390 && b.y > 0, "the switch is in view");
+            if (shots) await sp.screenshot({ path: join(shots, "map-phone.png") });
+          }
+        }
+        await fromMenu(sp, "Back to the story");
+        await sp.waitForSelector(".play");
+        await sp.setViewportSize({ width: 1280, height: 720 });
         // Every screen comes whole: never a beat over a blank or unpainted picture, and
         // at the end of a beat the way on stays shut (saying why) until the next screen
         // is written and painted.
@@ -1802,7 +2153,8 @@ Slow push in.`);
         );
         const shown = () =>
           sp.evaluate(() => {
-            const img = document.querySelector<HTMLImageElement>(".scene .layer.on, .scene img");
+            // (Whichever is there: the newest fades in over two frames.)
+            const img = document.querySelector<HTMLImageElement>(".scene .layer");
             return !!img && (img.complete || img instanceof HTMLVideoElement);
           });
         let sawWait = false;
@@ -1918,7 +2270,7 @@ Slow push in.`);
       );
       try {
         await waitForServer(`http://127.0.0.1:${offPort}`, off);
-        await check("no generator: Start and Play & edit, as far as it's written", sp, async () => {
+        await check("no generator: Start and Edit, as far as it's written", sp, async () => {
           const deadline = Date.now() + 120_000;
           await sp.goto(`http://127.0.0.1:${offPort}/`);
           await sp.fill("input[name=passphrase]", PASS);
@@ -1926,12 +2278,9 @@ Slow push in.`);
           // The list is home, even for one story.
           await sp.click(".title-screen .story-pick");
           await sp.waitForSelector(".home-card .story-title");
-          assert.equal(await sp.locator('.menu-item:has-text("Play & edit")').count(), 1);
-          // Play: the player, without the editing tools.
           await sp.click('.menu-item:has-text("Start")');
           await sp.waitForSelector(".play .dialog");
           await sp.waitForSelector(".scene .layer.on", { timeout: 30_000 });
-          assert.equal(await sp.locator('.quick button:has-text("Edit")').count(), 0);
           // Read on to where the writing stopped: it ends (or its choices are shut with
           // the reason), never a wait for writing that can't happen.
           let ended = false;
@@ -1953,13 +2302,13 @@ Slow push in.`);
             }
             await sp.waitForTimeout(80);
           }
-          // Play & edit: the editing tools are there; writing is refused, not hung.
+          // Edit: the tools are there; writing is refused, not hung.
           // ("/" is the story list: the story is picked from it.)
           await sp.goto(`http://127.0.0.1:${offPort}/`);
           await sp.click(".title-screen .story-pick");
           await sp.waitForSelector(".home-card .story-title");
-          await sp.click('.menu-item:has-text("Play & edit")');
-          await sp.waitForSelector('.quick button:has-text("Edit")');
+          await fromMenu(sp, "Edit");
+          await sp.waitForSelector(".edit-panel");
           const refused = await sp.evaluate(async () => {
             const h = sessionStorage.getItem("yarner.handle");
             const plays = await (await fetch(`/api/s/${h}/plays`)).json();

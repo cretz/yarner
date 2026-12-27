@@ -52,6 +52,9 @@ fn main() {
                 if let Some(a) = &b.arc {
                     println!("\n## THE BIGGER STORY (from beat {})\n{a}", i + 1);
                 }
+                if let Some(o) = &b.outline {
+                    println!("\n## THE OUTLINE (from beat {})\n{o}", i + 1);
+                }
                 if let Some(sc) = &b.scene {
                     println!(
                         "\n## SCENE {} | where: {} | who: {} | point: {} | ends: {}",
@@ -63,6 +66,9 @@ fn main() {
                     );
                 } else if let Some(l) = &b.label {
                     println!("\n## {l}");
+                }
+                for a in b.script.iter().flat_map(|s| &s.asked) {
+                    println!("  asked {:?}: {}", a.when, a.what);
                 }
                 println!("[{i}] media {:?}", b.show);
                 if let yarner_engine::model::Show::New { media } = &b.show

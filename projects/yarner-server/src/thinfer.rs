@@ -31,8 +31,8 @@ pub struct ThinferBackend {
     loading: Arc<Mutex<std::collections::HashSet<JobId>>>,
     /// Where queued jobs stand in line (from their progress streams).
     line: Arc<Mutex<HashMap<JobId, u32>>>,
-    /// What each model needs width and height to be multiples of.
-    multiples: Mutex<HashMap<String, u32>>,
+    /// What each model takes, from the model list (fetched once).
+    limits: Mutex<HashMap<String, ModelLimits>>,
     /// For the vault's own endpoints (the client crate has none): base URL and auth.
     http: reqwest::Client,
     base: String,
@@ -84,20 +84,33 @@ impl ThinferBackend {
             seen_adapters: Mutex::new(HashMap::new()),
             loading: Arc::new(Mutex::new(std::collections::HashSet::new())),
             line: Arc::new(Mutex::new(HashMap::new())),
-            multiples: Mutex::new(HashMap::new()),
+            limits: Mutex::new(HashMap::new()),
         })
     }
 }
 
 fn model<T: serde::de::DeserializeOwned>(name: &str) -> Result<T, BackendError> {
     serde_json::from_value(json!(name))
-        .map_err(|_| BackendError::Failed(format!("thinfer doesn't know the model {name:?}")))
+        .map_err(|_| BackendError::Refused(format!("thinfer doesn't know the model {name:?}")))
 }
 
-/// How many reference images a picture model takes.
-/// Reference images a picture model takes (shared with the engine, which names them).
-fn image_refs(model: &str) -> usize {
-    yarner_engine::engine::refs_accepted(model)
+/// What a job for a model has to keep to.
+#[derive(Clone, Copy, Debug)]
+struct ModelLimits {
+    /// Width and height are multiples of this.
+    multiple: u32,
+    /// Reference images a picture is made with at most.
+    refs: usize,
+}
+
+impl ModelLimits {
+    /// A model the list doesn't have (or no list yet): what's known of it here.
+    fn known(model: &str) -> Self {
+        Self {
+            multiple: 16,
+            refs: yarner_engine::engine::refs_accepted(model),
+        }
+    }
 }
 
 impl ThinferBackend {
@@ -162,12 +175,13 @@ fn lora_specs(l: &[yarner_engine::model::Lora]) -> Vec<thinfer_client::wire::Lor
         .collect()
 }
 
-/// `multiple`: what the job's model needs width and height to be multiples of.
+/// `limits`: what the job's model takes.
 fn spec(
     job: Job,
     session: Option<&thinfer_client::Session>,
-    multiple: &dyn Fn(&str) -> u32,
+    limits: &dyn Fn(&str) -> ModelLimits,
 ) -> Result<(JobSpec, JobKind), BackendError> {
+    let multiple = |m: &str| limits(m).multiple;
     Ok(match job {
         Job::Text(t) => {
             // A tool turn names the call it answers, and thinfer wants that call's tool
@@ -224,7 +238,7 @@ fn spec(
         }
         Job::Image(i) => {
             let mut s = ImageSpec::new(i.prompt);
-            let max = image_refs(&i.model);
+            let max = limits(&i.model).refs;
             s.model = Some(model(&i.model)?);
             let m = multiple(&i.model);
             s.width = Some(dim(i.width, m));
@@ -380,6 +394,7 @@ fn caps(m: thinfer_client::wire::ModelInfo) -> yarner_engine::backend::ModelCaps
         downloaded: m.downloaded,
         pausable: m.pausable,
         max_refs: refs.map_or(0, |r| r.max),
+        min_refs: refs.map_or(0, |r| r.min),
         ref_tag: refs.and_then(|r| r.prompt_tag.clone()),
         size_multiple: m.size.as_ref().map_or(16, |s| s.multiple),
         default_size: m.size.as_ref().map(|s| (s.default_width, s.default_height)),
@@ -450,7 +465,20 @@ fn failed(e: impl std::fmt::Display) -> BackendError {
     if m.contains("gone") || m.contains("unknown session") || m.contains("unknown node") {
         return BackendError::SessionGone;
     }
+    if refused(&m) {
+        return BackendError::Refused(m);
+    }
     BackendError::Failed(m)
+}
+
+/// thinfer turned the request itself down (thinfer_client::Error::Server with a 4xx
+/// status): asked again it's the same. Not what passes: busy, too many, timed out, or a
+/// key it doesn't take just now.
+fn refused(m: &str) -> bool {
+    m.strip_prefix("server returned ")
+        .and_then(|r| r.split(':').next())
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .is_some_and(|s| matches!(s, 400 | 404 | 405 | 413 | 415 | 422))
 }
 
 impl Backend for ThinferBackend {
@@ -476,18 +504,25 @@ impl Backend for ThinferBackend {
             };
             // Each model's size rule (from its model list; fetched once): a size the
             // story chose that the model can't take is rounded down, never refused.
-            if self.multiples.lock().expect("multiples").is_empty()
+            if self.limits.lock().expect("limits").is_empty()
                 && let Ok(list) = self.client.models().await
             {
-                *self.multiples.lock().expect("multiples") = list
-                    .models
+                let list: Vec<_> = list.models.into_iter().map(caps).collect();
+                *self.limits.lock().expect("limits") = list
                     .into_iter()
-                    .map(|m| (m.id, m.size.map_or(16, |s| s.multiple)))
+                    .map(|m| {
+                        let refs = m.max_refs as usize;
+                        let multiple = m.size_multiple;
+                        (m.id, ModelLimits { multiple, refs })
+                    })
                     .collect();
             }
-            let multiples = self.multiples.lock().expect("multiples").clone();
+            let limits = self.limits.lock().expect("limits").clone();
             let (spec, kind) = spec(job, session.as_deref(), &|model| {
-                multiples.get(model).copied().unwrap_or(16)
+                limits
+                    .get(model)
+                    .copied()
+                    .unwrap_or_else(|| ModelLimits::known(model))
             })?;
             // The story's adapters, opened with the vault password. None set: the plain
             // model (a picture without its adapters beats no picture).
@@ -532,7 +567,7 @@ impl Backend for ThinferBackend {
             };
             let opts = SubmitOptions {
                 priority,
-                preempt: preempt.then_some(thinfer_client::wire::PauseMode::StepEnd),
+                preempt: preempt.then_some(thinfer_client::wire::PauseMode::Now),
             };
             let j = Arc::new(
                 self.client
@@ -890,14 +925,14 @@ mod tests {
     /// own last frame back.
     #[test]
     fn a_clip_carrying_on_is_pinned_to_the_last_frame() {
-        let (pinned, _) = spec(clip(10, true), None, &|_| 16).unwrap();
+        let (pinned, _) = spec(clip(10, true), None, &ModelLimits::known).unwrap();
         let w = serde_json::to_value(&pinned).unwrap();
         assert_eq!(w["inputImage"], B64.encode(b"frame"));
         assert_eq!(w["refImages"].as_array().unwrap().len(), 8);
         assert_eq!(w["refAudios"].as_array().unwrap().len(), 1);
         assert_eq!(w["lastFrame"], true);
         // A cut: no frame, nine references.
-        let (cut, _) = spec(clip(10, false), None, &|_| 16).unwrap();
+        let (cut, _) = spec(clip(10, false), None, &ModelLimits::known).unwrap();
         let w = serde_json::to_value(&cut).unwrap();
         assert!(w.get("inputImage").is_none_or(|v| v.is_null()));
         assert_eq!(w["refImages"].as_array().unwrap().len(), 9);
@@ -961,7 +996,7 @@ mod tests {
             messages: vec![Message::new("user", "Write the next beat."), asked, answer],
             ..Default::default()
         });
-        let (spec, _) = spec(job, None, &|_| 16).unwrap();
+        let (spec, _) = spec(job, None, &ModelLimits::known).unwrap();
         let wire = serde_json::to_value(&spec).unwrap();
         let msgs = wire
             .pointer("/messages")
@@ -985,7 +1020,7 @@ mod tests {
             messages: vec![alone],
             ..Default::default()
         });
-        let (sent, _) = super::spec(job, None, &|_| 16).unwrap();
+        let (sent, _) = super::spec(job, None, &ModelLimits::known).unwrap();
         let wire = serde_json::to_value(&sent).unwrap();
         let msgs = wire
             .pointer("/messages")
@@ -1020,5 +1055,13 @@ mod tests {
             BackendError::Cancelled
         ));
         assert!(matches!(failed("out of memory"), BackendError::Failed(_)));
+        assert!(matches!(
+            failed("server returned 400: needs 1 to 3 input images"),
+            BackendError::Refused(_)
+        ));
+        assert!(matches!(
+            failed("server returned 503: busy"),
+            BackendError::Failed(_)
+        ));
     }
 }

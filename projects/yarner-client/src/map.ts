@@ -3,8 +3,20 @@
 // rows by a tidy-tree pass over the BFS tree. Only what's in view is drawn.
 
 import type { MapEdge, MapNode, MapView } from "./api.ts";
+import type { Prefs } from "./play/overlays.ts";
 import type { Source } from "./source.ts";
-import { h, layer, onCleanup, toast } from "./ui.ts";
+import {
+  action,
+  h,
+  layer,
+  onCleanup,
+  placeBar,
+  signal,
+  toast,
+  untrack,
+  type Cover,
+  type Signal,
+} from "./ui.ts";
 
 // Tile size and spacing: the story's shape (set when the map opens; one map at a time).
 let W = 128;
@@ -322,17 +334,18 @@ export function layout(m: MapView): Layout {
 }
 
 export interface MapOpts {
-  editing: boolean;
-  /** Seen beats off the current path can be gone to too. */
-  seenJump?: boolean;
+  /** Holds its "Show everything" switch, kept with the story. */
+  prefs: Signal<Prefs>;
   /** The story's picture shape (width, height): tiles take it. */
   frame?: [number, number];
-  pick: (n: MapNode) => Promise<void>;
+  /** Go to that screen, or edit it. */
+  pick: (n: MapNode, edit: boolean) => Promise<void>;
+  cover: Cover;
 }
 
-export function openMap(src: Source, play: string, opts: MapOpts) {
+export function openMap(src: Source, play: string, opts: MapOpts): () => void {
   shapeTiles(opts.frame);
-  layer((close) => mapView(src, play, opts, close));
+  return layer((close) => mapView(src, play, opts, close), opts.cover.onClose);
 }
 
 function mapView(src: Source, play: string, opts: MapOpts, close: () => void): Node {
@@ -360,25 +373,18 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
       })),
   });
 
-  // Anything you've seen can be gone back to, from any route (2026-11-21 alpha: after
-  // going back and taking another way, the old route couldn't be clicked).
-  const clickable = (n: MapNode) =>
-    opts.editing || n.path_index != null || (!!opts.seenJump && n.seen);
-  // Spoilers: in play, what's ahead of the reader or on paths they didn't take (and
-  // haven't seen) stays blurred until they say they're fine seeing it.
-  let reveal = opts.editing;
-  const spoiler = (n: MapNode) => !reveal && !n.on_path && !n.seen;
-  const askReveal = () => {
-    if (reveal) return true;
-    if (
-      !confirm(
-        "Show the rest of the story map? It will spoil what's ahead and paths you haven't taken.",
-      )
-    )
-      return false;
-    reveal = true;
+  // Spoilers: what's ahead of the reader or on paths they didn't take (and haven't seen)
+  // stays blurred until they switch "Show everything" on, which then stays on.
+  const all = () => opts.prefs.peek().map_all;
+  const spoiler = (n: MapNode) => !all() && !n.on_path && !n.seen;
+  // Whatever shows can be gone to (without an editor, only back along the path).
+  const clickable = (n: MapNode) => n.path_index != null || (!!src.edit && !spoiler(n));
+  const showAll = (on: boolean) => {
+    const next = { ...opts.prefs.peek(), map_all: on };
+    opts.prefs.set(next);
+    src.setPrefs(next).catch((e: Error) => toast(e.message, "error"));
+    tip.hidden = true;
     dirty = true;
-    return true;
   };
 
   const center = (l: Laid | null) => {
@@ -401,10 +407,10 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
       Math.max(...ys) + H,
     ];
     const w = canvas.clientWidth;
-    const hh = canvas.clientHeight - 100;
+    const hh = canvas.clientHeight - 170;
     s = Math.min(1.2, Math.max(0.05, Math.min(w / (x1 - x0 + 80), hh / (y1 - y0 + 80))));
     tx = (w - (x1 - x0) * s) / 2 - x0 * s;
-    ty = 60 + (hh - (y1 - y0) * s) / 2 - y0 * s;
+    ty = 125 + (hh - (y1 - y0) * s) / 2 - y0 * s;
     dirty = true;
   };
 
@@ -412,7 +418,9 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
     try {
       const m = await src.map(play);
       L = layout(m);
-      count.textContent = `${m.nodes.length} beats`;
+      count.textContent = m.nodes.length
+        ? `${m.nodes.length} screen${m.nodes.length > 1 ? "s" : ""}`
+        : "The first screen is being made";
       if (!placed) {
         placed = true;
         center(L.current ?? (m.root ? (L.byId.get(m.root) ?? null) : null));
@@ -722,7 +730,7 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
     const n = l.n;
     if (spoiler(n)) {
       tip.replaceChildren(
-        h("small", null, "Hidden so it isn't spoiled. Tap to show the whole map."),
+        h("small", null, 'Hidden so it isn\'t spoiled. "Show everything" shows it.'),
       );
       tip.hidden = false;
       const r = canvas.getBoundingClientRect();
@@ -742,13 +750,7 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
         h("small", null, state.join(", ")),
         clickable(n)
           ? null
-          : h(
-              "small",
-              { class: "muted" },
-              opts.seenJump
-                ? "Not seen yet: play on to reach it (or use edit mode to jump anywhere)."
-                : "In play mode you can go back along your path only. Use edit mode to jump anywhere.",
-            ),
+          : h("small", { class: "muted" }, "You can go back along your path only."),
       ].filter((x) => x !== null),
     );
     tip.hidden = false;
@@ -807,21 +809,17 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
   });
   // The tap itself: on click, so it's fully handled here and closing the map can't pass
   // it on to the screen underneath.
-  canvas.addEventListener("click", async (e) => {
+  canvas.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
     if (moved) return;
     const r = canvas.getBoundingClientRect();
     const l = hit(e.clientX - r.left, e.clientY - r.top);
-    if (!l) return;
-    if (spoiler(l.n)) return void askReveal();
+    if (!l) return chosen.set(null);
+    if (spoiler(l.n)) return showTip(l, e.clientX - r.left, e.clientY - r.top);
     if (!clickable(l.n)) return;
-    try {
-      await opts.pick(l.n);
-      close();
-    } catch (err) {
-      toast((err as Error).message, "error");
-    }
+    tip.hidden = true;
+    chosen.set(l.n);
   });
   canvas.addEventListener("pointerleave", () => {
     if (!pointers.size) showTip(null, 0, 0);
@@ -836,6 +834,31 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
     { passive: false },
   );
 
+  // The screen tapped, and what can be done with it from here.
+  const chosen = signal<MapNode | null>(null);
+  const picked = () => {
+    const n = chosen();
+    if (!n) return null;
+    const pick = async (edit: boolean) => {
+      await opts.pick(n, edit);
+      close();
+    };
+    return untrack(() =>
+      h(
+        "div",
+        { class: "map-picked" },
+        n.label ? h("strong", null, n.label) : null,
+        h("p", null, n.excerpt || "…"),
+        h(
+          "div",
+          { class: "row" },
+          action("Go there", () => pick(false), { class: "primary", name: "map-go" }),
+          src.edit ? action("Edit", () => pick(true), { name: "map-edit" }) : null,
+        ),
+      ),
+    );
+  };
+
   const legend = (cls: string, label: string) =>
     h("span", { class: "legend-item" }, h("i", { class: `lg ${cls}` }), label);
 
@@ -843,19 +866,37 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
     "div",
     {
       class: "map",
-      "data-mode": opts.editing ? "edit" : "play",
       // Clicks never reach the screen underneath.
       onClick: (e: Event) => e.stopPropagation(),
     },
     canvas,
     tip,
-    h("button", { class: "icon close map-close", title: "Close (Esc)", onClick: close }, "×"),
+    opts.cover.lead ?? null,
+    picked,
+    placeBar("Map", close, count),
     h(
-      "header",
-      { class: "map-head" },
-      h("h2", null, "Story map"),
-      count,
-      h("span", { class: "grow" }),
+      "div",
+      { class: "map-tools" },
+      h(
+        "label",
+        { class: "check", title: "What's ahead, and the ways you didn't take" },
+        h("input", {
+          type: "checkbox",
+          name: "map-all",
+          checked: () => opts.prefs().map_all,
+          onChange: (e: Event) => showAll((e.target as HTMLInputElement).checked),
+        }),
+        h("span", null, "Show everything"),
+      ),
+      h("button", { onClick: fit, title: "Show the whole story" }, "Fit"),
+      h(
+        "button",
+        {
+          onClick: () => center(L?.current ?? null),
+          title: "Back to where you are",
+        },
+        "Center",
+      ),
       h(
         "div",
         { class: "legend" },
@@ -868,35 +909,11 @@ function mapView(src: Source, play: string, opts: MapOpts, close: () => void): N
         legend("video", "has a video"),
         legend("unwritten", "not written yet"),
       ),
-      h("button", { onClick: fit, title: "Show the whole story" }, "Fit"),
-      h(
-        "button",
-        {
-          onClick: () => center(L?.current ?? null),
-          title: "Back to where you are",
-        },
-        "Center",
-      ),
-      opts.editing
-        ? null
-        : h(
-            "button",
-            {
-              class: "map-spoilers",
-              title: "Show beats ahead and paths you didn't take",
-              onClick: () => askReveal(),
-            },
-            "Show all",
-          ),
     ),
     h(
       "p",
       { class: "map-hint" },
-      opts.editing
-        ? "Edit mode: click any beat to continue from there. Scroll or pinch to zoom, drag to move."
-        : opts.seenJump
-          ? "Tap any beat you've seen to go there. Blurred beats you haven't seen yet. Pinch to zoom, drag to move."
-          : "Tap a beat on your path to go back there. Blurred beats are ahead or on paths you didn't take. Pinch to zoom, drag to move.",
+      "Tap a screen to go there or edit it. Pinch or scroll to zoom, drag to move.",
     ),
   );
 }

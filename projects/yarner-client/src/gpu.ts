@@ -1,6 +1,6 @@
 // "Pause": the GPU given back (every story stops, the alpha's thinfer is stopped and its
 // memory freed; cancelled work is made again on resume). One state for every screen, so
-// resuming anywhere (the story list, setup, Edit > Queue) shows everywhere.
+// resuming anywhere (the story list, setup, "Being made" in the menu) shows everywhere.
 
 import { gpuState, setGpuPaused, type GpuState } from "./api.ts";
 import { h, signal, toast } from "./ui.ts";
@@ -40,7 +40,7 @@ const button = (s: GpuState) =>
     label(s),
   );
 
-/** The full control (Edit > Queue): pause or resume, with what it does. */
+/** The full control ("Being made"): pause or resume, with what it does. */
 export function gpuControl(): Node {
   void refreshGpu();
   return h("div", { class: "gpu-control" }, () => {

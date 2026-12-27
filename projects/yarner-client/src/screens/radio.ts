@@ -4,9 +4,10 @@
 
 import type { RadioView, Reaction, Settings, SetupView, SongView, StoryInfo } from "../api.ts";
 import type { Nav } from "../main.ts";
+import { covered, entries, homeName, onScreen, pageBar } from "../menu.ts";
 import type { Editor, Source } from "../source.ts";
-import { action, h, modal, onCleanup, signal, toast, untrack, type Signal } from "../ui.ts";
-import { authorPlay, finishedToggle, openDelete } from "./home.ts";
+import { action, effect, h, modal, onCleanup, signal, toast, untrack, type Signal } from "../ui.ts";
+import { authorPlay } from "./home.ts";
 import { promptField } from "./setup.ts";
 
 const report = (e: unknown) => toast(e instanceof Error ? e.message : String(e), "error");
@@ -21,47 +22,24 @@ const mmss = (secs: number) => {
 export function radioHomeScreen(src: Source, nav: Nav): Node {
   const info = signal<StoryInfo | null>(null);
   src.info().then(info.set, report);
-  return h("div", { class: "home" }, h("div", { class: "home-shade" }), () => {
-    const i = info();
-    if (!i) return h("div", { class: "home-card" }, h("p", { class: "muted" }, "Opening..."));
-    return untrack(() =>
-      h(
-        "div",
-        { class: "home-card" },
-        h("p", { class: "eyebrow" }, "yarner radio"),
-        h("h1", { class: "story-title" }, i.title || "Untitled"),
+  return h(
+    "div",
+    { class: "place" },
+    pageBar(src, nav, "radio", homeName("radio")),
+    h("div", { class: "home" }, h("div", { class: "home-shade" }), () => {
+      const i = info();
+      if (!i) return h("div", { class: "home-card" }, h("p", { class: "muted" }, "Opening..."));
+      return untrack(() =>
         h(
           "div",
-          { class: "menu" },
-          action("Listen", async () => nav.go({ to: "play", play: await authorPlay(src) }), {
-            class: "menu-item primary",
-          }),
-          src.edit
-            ? h("button", { class: "menu-item", onClick: () => nav.go({ to: "setup" }) }, "Setup")
-            : null,
-          src.edit ? finishedToggle(src.edit, i, "radio") : null,
-          src.kind === "server"
-            ? h(
-                "button",
-                { class: "menu-item", onClick: () => nav.go({ to: "title" }) },
-                "All stories and movies",
-              )
-            : null,
-          h("button", { class: "menu-item", onClick: () => void nav.lock() }, "Lock"),
-          src.edit
-            ? h(
-                "button",
-                {
-                  class: "menu-item danger",
-                  onClick: () => openDelete(src, nav, i.title, "radio"),
-                },
-                "Delete station",
-              )
-            : null,
+          { class: "home-card" },
+          h("p", { class: "eyebrow" }, "yarner · radio"),
+          h("h1", { class: "story-title" }, i.title || "Untitled"),
+          h("div", { class: "menu" }, entries(src, nav, i, "radio")),
         ),
-      ),
-    );
-  });
+      );
+    }),
+  );
 }
 
 /** Upload a recording; its media id. */
@@ -100,18 +78,20 @@ export function radioSetupScreen(src: Source, nav: Nav): Node {
       }),
       h("span", { class: "muted small" }, hint),
     );
+  const bar = pageBar(
+    src,
+    nav,
+    "radio",
+    "Setup",
+    action("Listen", async () => nav.go({ to: "play", play: await authorPlay(src) }), {
+      class: "primary",
+    }),
+  );
   return h(
     "div",
-    { class: "setup radio-setup" },
-    h(
-      "div",
-      { class: "setup-top" },
-      h("button", { class: "link", onClick: () => nav.go({ to: "home" }) }, "← Station"),
-      action("Listen", async () => nav.go({ to: "play", play: await authorPlay(src) }), {
-        class: "primary",
-      }),
-    ),
-    () => {
+    { class: "place" },
+    bar,
+    h("div", { class: "page setup radio-setup" }, () => {
       const v = setup();
       if (!v) return h("p", { class: "muted" }, "Loading...");
       return untrack(() => {
@@ -120,7 +100,7 @@ export function radioSetupScreen(src: Source, nav: Nav): Node {
         const reference = s.station_reference;
         return h(
           "div",
-          null,
+          { class: "cards" },
           h(
             "section",
             { class: "card" },
@@ -195,13 +175,14 @@ export function radioSetupScreen(src: Source, nav: Nav): Node {
           ),
         );
       });
-    },
+    }),
   );
 }
 
 /** The player: the song playing, moving on (with a reaction), requests, the library. */
-export function radioScreen(src: Source, playId: string, nav: Nav): Node {
+export function radioScreen(src: Source, playId: string): Node {
   const ed = src.edit;
+  onScreen({ play: playId });
   const view = signal<RadioView | null>(null);
   const showLyrics = signal(false);
   const library = signal(false);
@@ -263,6 +244,15 @@ export function radioScreen(src: Source, playId: string, nav: Nav): Node {
       ),
     );
   };
+  // Held while the menu or a place covers it, and on again after.
+  effect(() => {
+    if (!covered()) return;
+    const was = !audio.paused;
+    audio.pause();
+    return () => {
+      if (was) void audio.play().catch(() => {});
+    };
+  });
   audio.addEventListener("ended", askThenNext);
   void load();
   const unsub = src.subscribe(playId, () => {
@@ -408,7 +398,6 @@ export function radioScreen(src: Source, playId: string, nav: Nav): Node {
     h(
       "div",
       { class: "radio-top" },
-      h("button", { class: "link", onClick: () => nav.go({ to: "home" }) }, "← Station"),
       h("button", { class: "link open-library", onClick: () => library.set(true) }, "Library"),
     ),
     () => {
@@ -437,15 +426,10 @@ export function radioScreen(src: Source, playId: string, nav: Nav): Node {
               { class: "muted" },
               v?.waiting ? "Making the first song…" : "Press Next to start.",
             ),
-        v?.failing
-          ? h(
-              "p",
-              { class: "notice failing" },
-              `The last few songs failed, so no new ones are being made (${v.failing}). Request a song to try again.`,
-            )
-          : v?.waiting
-            ? h("p", { class: "muted waiting" }, "Making the next song…")
-            : null,
+        // (What failed is said over every screen: see `problems.ts`.)
+        v?.waiting && !v.failing
+          ? h("p", { class: "muted waiting" }, "Making the next song…")
+          : null,
         v?.making.length
           ? h(
               "ul",

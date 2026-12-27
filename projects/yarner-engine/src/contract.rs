@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::backend::ToolDef;
-use crate::model::{Choice, Line, Next, ScenePlan, Sheet};
+use crate::model::{Line, Next, ScenePlan, Sheet};
 
 // Each option is named by its own key ("keep", {"image":{...}}, {"choices":[...]}), never
 // by a "type" field: servers may sort a schema's keys (serde_json without
@@ -43,91 +43,21 @@ pub enum MediaOut {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NextOut {
-    Continue,
-    Choices(Offer),
-    /// Another beat on this way (out of a choice): what still has to happen on it.
-    Stay(String),
-    /// This way (out of a choice) has played out: on to where all its ways meet.
-    Back,
-    /// What the player picked at an earlier choice decides how it goes on.
-    Depends {
-        on: String,
-        #[serde(default, alias = "then_anyway")]
-        meets: String,
-        #[serde(default)]
-        so: Vec<PickNow>,
-    },
-    /// The scene is over: what happened in it, for the story so far.
-    EndScene {
-        summary: String,
-        /// Where the story goes on: a next scene another way through this one went on
-        /// to (its opening beat's id), or "new" (or nothing) for a scene of its own.
-        #[serde(default)]
-        goes_on: Option<String>,
-    },
-    End,
-}
-
-/// What one of an earlier choice's options brings now.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PickNow {
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub now: String,
-}
-
-/// A decision for the player.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "OfferIn")]
-pub struct Offer {
-    pub options: Vec<Choice>,
-    /// What the story goes on to whichever is picked.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub meets: Option<String>,
-}
-
-/// As written: a bare list from a model whose replies aren't held to the schema.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OfferIn {
-    List(Vec<Choice>),
-    Whole {
-        options: Vec<Choice>,
-        #[serde(default, alias = "then_anyway")]
-        meets: Option<String>,
-    },
-}
-
-impl From<OfferIn> for Offer {
-    fn from(o: OfferIn) -> Self {
-        let (options, meets) = match o {
-            OfferIn::List(options) => (options, None),
-            OfferIn::Whole { options, meets } => (options, meets),
-        };
-        Self {
-            options,
-            meets: meets.filter(|m| !m.trim().is_empty()),
-        }
-    }
-}
-
 /// One beat as the LLM writes it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BeatOut {
     pub lines: Vec<Line>,
     #[serde(default = "keep")]
     pub media: MediaOut,
-    /// Opens a scene: its plan.
-    #[serde(default)]
+    /// Opens a scene: its plan (from the scene's script, not the reply).
+    #[serde(skip)]
     pub scene: Option<ScenePlan>,
     /// Changes to the state sheet.
     #[serde(default)]
     pub state: Sheet,
-    pub next: NextOut,
+    /// What it goes on to (from the scene's script, not the reply).
+    #[serde(skip, default = "go_on")]
+    pub next: Next,
     /// Sounds to play (sound effects, background sounds).
     #[serde(default)]
     pub sounds: Vec<SoundOut>,
@@ -146,26 +76,12 @@ pub struct SoundOut {
     pub looped: bool,
 }
 
-fn keep() -> MediaOut {
-    MediaOut::Keep
+fn go_on() -> Next {
+    Next::Continue
 }
 
-impl NextOut {
-    pub fn into_next(self) -> Next {
-        match self {
-            NextOut::Continue => Next::Continue,
-            NextOut::Choices(o) => Next::Choices {
-                choices: o.options,
-                meets: o.meets,
-            },
-            // (What these go on to takes the story to know: see `commit_beat`.)
-            NextOut::Stay(_)
-            | NextOut::EndScene { .. }
-            | NextOut::Back
-            | NextOut::Depends { .. } => Next::Continue,
-            NextOut::End => Next::End,
-        }
-    }
+fn keep() -> MediaOut {
+    MediaOut::Keep
 }
 
 /// Parse a reply, tolerating code fences and leading prose (models without enforced
@@ -174,29 +90,12 @@ pub fn parse(reply: &str) -> Result<BeatOut, String> {
     let t = reply.trim();
     let start = t.find('{').ok_or("no JSON object in reply")?;
     let end = t.rfind('}').ok_or("no JSON object in reply")?;
-    let mut v: Value =
+    let v: Value =
         serde_json::from_str(&t[start..=end]).map_err(|e| format!("bad beat JSON: {e}"))?;
-    // Every "next" is written as an object of one key ({"continue":true}): with a bare
-    // word beside objects, Gemma took any object offered (2026-12-01: a scene ended on
-    // the first beat it could, every time; choices whenever allowed).
-    if let Some(n) = v.get_mut("next")
-        && let Some(k) = n
-            .as_object()
-            .filter(|o| o.len() == 1)
-            .and_then(|o| o.keys().next().cloned())
-        && (k == "continue" || k == "end" || k == "back")
-    {
-        *n = Value::String(k);
-    }
     let mut out: BeatOut = serde_json::from_value(v).map_err(|e| format!("bad beat JSON: {e}"))?;
     out.lines.iter_mut().for_each(tidy_line);
     if out.lines.is_empty() {
         return Err("beat has no lines".into());
-    }
-    if let NextOut::Choices(o) = &out.next
-        && (o.options.is_empty() || o.options.iter().any(|c| c.label.trim().is_empty()))
-    {
-        return Err("choices must be non-empty labels".into());
     }
     Ok(out)
 }
@@ -471,23 +370,8 @@ pub fn schema() -> Value {
 /// pictures back to back, and invent ids to rejoin or reuse.
 #[derive(Clone, Debug)]
 pub struct Allow {
-    pub choices: bool,
-    /// The beat must offer choices (or end): too many have gone by without one.
-    pub must_choose: bool,
     /// A new picture or video.
     pub new_media: bool,
-    /// It opens a scene (the first beat, or after one ended): the plan is required.
-    pub scene_start: bool,
-    /// It may end the scene.
-    pub end_scene: bool,
-    /// Next scenes other ways through this scene went on to (their opening beats' ids):
-    /// on ending it, the storyteller picks one or "new".
-    pub goes_on: Vec<String>,
-    /// It is on a way out of a choice, which may go back to where the ways meet.
-    pub back: bool,
-    /// Earlier choices (their beats' ids, and the labels of their options) whose pick may
-    /// decide how it goes on.
-    pub depends: Vec<(String, Vec<String>)>,
     /// Pictures it may show again (`None`: any id).
     pub reuse: Option<Vec<String>>,
     /// Images it may use as references (`None`: any id).
@@ -497,8 +381,6 @@ pub struct Allow {
     /// The beat must put a picture up (no "keep"): nothing is on screen yet, or the same
     /// one has been up too long.
     pub must_show: bool,
-    /// The story may end here.
-    pub end: bool,
     /// How a line may be said (the deliveries of the voices; `None`: lines aren't
     /// voiced, no field).
     pub deliveries: Option<Vec<String>>,
@@ -509,19 +391,11 @@ pub struct Allow {
 impl Default for Allow {
     fn default() -> Self {
         Self {
-            choices: true,
-            must_choose: false,
             new_media: true,
-            scene_start: false,
-            end_scene: true,
-            goes_on: vec![],
-            back: false,
-            depends: vec![],
             reuse: None,
             refs: None,
             max_lines: 6,
             must_show: false,
-            end: true,
             deliveries: None,
             sounds: false,
         }
@@ -629,88 +503,6 @@ fn schema_open(allow: &Allow) -> Value {
             json!({"seconds": {"type": "number"}}),
         ));
     }
-    // Forced to choose: no carrying on (or flowing back into another line) instead.
-    let choose = allow.must_choose && allow.choices;
-    let mut next_options = vec![];
-    if !choose {
-        // (On a way out of a choice, going on says what for: "continue" was taken every
-        // time, and no way ever went back, 2026-12-22.)
-        next_options.push(match allow.back {
-            true => one("stay", s(400)),
-            false => one("continue", json!({"const": true})),
-        });
-    }
-    if allow.end {
-        next_options.push(one("end", json!({"const": true})));
-    }
-    if allow.end_scene && !choose && !allow.scene_start {
-        let mut end =
-            json!({"type": "object", "properties": {"summary": s(500)}, "required": ["summary"]});
-        if !allow.goes_on.is_empty() {
-            let mut to: Vec<Value> = allow.goes_on.iter().map(|i| json!(i)).collect();
-            to.push(json!("new"));
-            end["properties"]["goes_on"] = json!({"enum": to});
-            end["required"] = json!(["summary", "goes_on"]);
-        }
-        next_options.push(one("end_scene", end));
-    }
-    if allow.back {
-        next_options.push(one("back", json!({"const": true})));
-    }
-    if !choose {
-        // Each pick's own part of it, all said (one line for all came out as mood).
-        for (on, picks) in &allow.depends {
-            // Under its own label: left as a bare list, it wrote the last choice's options
-            // over again as an earlier one's.
-            let each: Vec<Value> = picks
-                .iter()
-                .map(|l| {
-                    json!({
-                        "type": "object",
-                        "properties": {"label": {"const": l}, "now": s(500)},
-                        "required": ["label", "now"]
-                    })
-                })
-                .collect();
-            let n = each.len();
-            next_options.push(one(
-                "depends",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "on": {"const": on},
-                        "so": {"type": "array", "minItems": n, "maxItems": n, "prefixItems": each, "items": false},
-                        "then_anyway": s(500)
-                    },
-                    "required": ["on", "so", "then_anyway"]
-                }),
-            ));
-        }
-    }
-    if allow.choices {
-        let options = json!({"type": "array", "minItems": 2, "maxItems": 4, "items": {
-            "type": "object",
-            // No JSON punctuation inside a label: a model that loses track of
-            // where it is writes the rest of the object into the string.
-            "properties": {
-                // Never opened by a quote mark or ended on a space: a quoted word
-                // inside a quoted label closed it early ("'What does ").
-                "label": {"type": "string", "maxLength": 80, "pattern": r#"^[^{}\[\]\s'"“‘][^{}\[\]]*[^{}\[\]\s]$"#},
-                "likely": {"type": "number", "minimum": 0, "maximum": 1},
-                "stays_apart": {"const": true},
-                "way": s(700)
-            },
-            "required": ["label", "way"]
-        }});
-        next_options.push(one(
-            "choices",
-            json!({
-                "type": "object",
-                "properties": {"options": options, "then_anyway": s(500)},
-                "required": ["options", "then_anyway"]
-            }),
-        ));
-    }
     // Said by someone on every line, named first ("narration" when nobody speaks): left
     // optional, models left it out of dialogue too, and the line wasn't spoken in its
     // speaker's voice (2026-11-24 alpha, again and again). Choosing it first makes the
@@ -740,28 +532,12 @@ fn schema_open(allow: &Allow) -> Value {
                 }
             },
             "media": {"anyOf": media_options},
-            "state": state_schema(),
-            "next": {"anyOf": next_options}
+            "state": state_schema()
         },
         // Asked for on every beat ({} when nothing changed): optional, it went unwritten
         // for whole runs (2026-12-01 real run: 10 beats, Ruth met, nothing noted).
-        "required": ["lines", "media", "state", "next"]
+        "required": ["lines", "media", "state"]
     });
-    // The plan comes first in a scene's opening beat: decided before it's written.
-    if allow.scene_start {
-        v["properties"]["scene"] = json!({
-            "type": "object",
-            "properties": {
-                "title": s(60),
-                "where": s(160),
-                "who": strs,
-                "point": s(240),
-                "ends": s(240)
-            },
-            "required": ["title", "where", "who", "point", "ends"]
-        });
-        v["required"] = json!(["scene", "lines", "media", "state", "next"]);
-    }
     if allow.sounds {
         v["properties"]["sounds"] = json!({
             "type": "array",
@@ -813,27 +589,17 @@ pub fn tools() -> Vec<ToolDef> {
 /// The engine's own prompt. Authors override any of this in plain English in their prompts.
 pub const ENGINE_PROMPT: &str = r#"You are the storyteller of an interactive adventure story. The player reads one beat at a time and sometimes picks from choices you offer. You decide everything: who speaks, what they say, what the player sees, when to offer choices and how the world reacts.
 
-The story is a series of scenes. A scene is a whole episode: one situation played out fully, over many beats and the player's choices in it, until its point is resolved (an outcome that changes where the story stands, not the next step of a conversation). Walking to another spot nearby, someone arriving or the talk turning doesn't end a scene; once its point is resolved, end it. The player's choices change what happens and what is remembered; at a scene's end, the ways through it go on to the same next scene when that fits what happened on them, or to a scene of their own when it doesn't.
+The story is a series of scenes. Before a scene is played you write it out in moments: what happens in each, where the player decides something, what comes of each option, and what stays of it for later. Then you write it beat by beat, one moment to a beat. The player's picks lead through different moments, come together again, and matter in later scenes.
 
-The story is one road that every player travels, whatever they pick. A pick opens a short way of its own: for a beat or a few, what comes of it plays out, and then the ways meet and the story goes on. What the pick changed stays with the player (who trusts them, what they know, carry, broke or promised) and matters again later, when it opens a short way of its own once more. Only now and then is a pick so big that the story can't come back from it, and goes its own way for good.
-
-Write ONE beat per reply as a JSON object:
-- "scene" (only when a scene opens; asked for then): its plan. "title", "where" (the place and time), "who" (names), "point" (what it's for) and "ends" (the outcome that resolves it). Its "state" brings the sheet to the scene's start: how everyone in it looks and is now (time may have passed since they were last written), clearing what no longer holds. Stay inside the current scene until it ends.
+Write ONE beat per reply, the moment it is, as a JSON object:
 - "lines": 1 to 6 short lines shown one at a time. "speaker" on every line, first: the name of whoever says it aloud, as the reader knows them now (once the story gives them a name, use it, not your first description of them), or "narration" when nobody does. A line someone says aloud is theirs: put the words alone in "text" (no quote marks, no "she says") and their name in "speaker"; narration describes, it never carries anyone's spoken words. Several people talking is several lines, one per speaker.
 - "media": what is on screen.
   - "keep" keeps the current picture. Several beats usually play over one picture.
-  - {"reuse":"<id>"} shows an earlier picture again. Great for conversations: switch between existing shots of each speaker instead of making new ones.
+  - {"reuse":"<id>"} shows a picture of this scene again, from the ones listed as such: for a conversation where nothing visible has changed since. A picture whose moment has passed is never shown again.
   - {"image":{"prompt":"...","caption":"...","objects":[names],"refs":[ids]}} makes a new picture. When to make one is up to the author's guidance on pictures and video below. "prompt" describes the full shot in rich, concrete detail (the picture model knows nothing of the story or the earlier pictures): who or what is in it and exactly how they look, their pose, expression, gaze and what they are doing in this moment, the place, light and time of day, mood, and the framing and camera angle. "caption" is a short label so you can find and reuse it later. "objects" names who and what is in it.
   - {"video":{...}} same fields plus optional "seconds": a moving scene, when the author's guidance calls for one. Its "prompt" describes the whole shot as fully as a picture's (who, how they look and are placed, the place, light, framing) and also what moves and how, from start to end.
   - "refs" (both): ids of existing images the new one draws on, from the pictures listed to you and the objects' reference pictures. List every image you use in "refs" (by id); in "prompt", call them <Picture 1>, <Picture 2>, ... in the order of "refs" (<Picture 1> is the first id in "refs"; a <Picture N> with no Nth ref means nothing) and say how each is used: keep a face or a look ("Mira's face from <Picture 1>, now in a storm coat"), include something, or, for a video, start exactly from it ("starts exactly as <Picture 1>, then ..."). Which images, and how, is your call (follow the author's guidance if it says). Every ref makes it slower to make: use only the ones that matter, usually none to two.
 - "state": the state sheet, how everyone and everything is right now: {"<who or what>":{"<attribute>":"<value>"}}. Every beat: write only what changes ({} when nothing did; "" removes an attribute). Be liberal with attributes and name them as you like: one for each thing about someone or something that could matter later or show in a picture (how they look, what they wear and carry, any visible state, where they are, what they're doing, how they feel about the player, ...), in detail, so a change rewrites only what changed. Use "player" for the player and "story" for anything else to remember (promises, secrets, what the player did). Pictures and later scenes are drawn from this sheet, so whenever the story changes something, write it here.
-- "next": how the story continues.
-  - {"continue":true} for the next beat of this scene.
-  - {"choices":{"options":[{"label":"...","likely":0.5,"way":"..."},...],"then_anyway":"..."}} to let the player decide (2 to 4 options, short labels in the player's voice). "way": what happens because of that pick and no other, in the next beat or few, decided now and told as fact in a sentence or two (what it gets the player, what it costs), never what "might" or "could" happen; at its end everyone is where "then_anyway" finds them. "then_anyway": what happens next to everyone once their way is over, and would have happened whatever they picked: someone comes, calls, finds or does something for reasons of their own, that turns the story. Never the result of the pick or a reaction to it (that is the "way"), never a place, a sound or the weather. "likely" is your guess how probable each pick is. "stays_apart":true on an option only when picking it sends the story somewhere it can never come back from: rare. Offer choices at real decision points: each pick is a different thing to do, with its own gain and its own cost, that a player could honestly hesitate between, and the beat has shown what's at stake. Never several ways to ask the same thing, to answer politely or to go on. Write what each pick changes into the state sheet.
-  - {"back":true} or {"stay":"..."} (on the way of a pick, instead of "continue"): "back" once what the pick was to bring has happened, and the story goes on to where the ways meet; "stay" for one more beat of its own, saying what still has to happen on it.
-  - {"depends":{"on":"<id>","so":[{"label":"...","now":"..."},...],"then_anyway":"..."}} (when offered) where something the player picked earlier now decides what happens: everyone gets the next beats that follow from their own pick, without being asked ("so": for each option of that earlier choice, what happens now to those who picked it and to no one else: a different thing done, given, refused or known, never a different mood), and then the ways meet again: "then_anyway" is what happens next to all of them whatever they picked, the event itself.
-  - {"end_scene":{"summary":"...","goes_on":"..."}} once the scene has played out the way its plan says it ends: a few sentences of what happened in it, including what the player did. "goes_on" (asked for when other ways through this scene already went on): one of those next scenes when it fits what happened on this way too, or "new" when what happened here (and earlier) calls for a different next scene. A scene that several ways go on to must fit all of them: open each scene in a way that fits however the last one went, and let later scenes follow from what the state sheet remembers.
-  - {"end":true} only when the story is truly over (when it's offered at all).
 
 # Writing it well
 - Every beat changes something: the player learns, gains, loses or is offered something, or someone does something that can't be undone.
@@ -841,45 +607,11 @@ Write ONE beat per reply as a JSON object:
 - People want something from each other and talk around it, each in their own way: they dodge, bargain, joke, let something slip, answer a different question.
 - What the player did comes back: people remember it, and it opens or closes things later.
 
-Keep the story moving. Stay consistent with the objects, prompts, state sheet and story so far you are given. Lines are read slowly, so keep each one short and vivid."#;
+Keep the story moving fast: every beat gets somewhere the last one hadn't, with no scene-setting twice and no recap. Stay consistent with the objects, prompts, state sheet and story so far you are given. Lines are read slowly, so keep each one short and vivid."#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_decision_says_where_its_ways_meet() {
-        let b = parse(r#"{"lines":[{"text":"x"}],"next":{"choices":{"options":[{"label":"Office"},{"label":"Leave town","stays_apart":true}],"meets":"The bell rings."}}}"#).unwrap();
-        let Next::Choices { choices, meets } = b.next.into_next() else {
-            panic!("no choices")
-        };
-        assert_eq!(meets.as_deref(), Some("The bell rings."));
-        assert_eq!(choices[0].lasting, None);
-        assert_eq!(choices[1].lasting, Some(true));
-        let next = |n: &str| {
-            parse(&format!(r#"{{"lines":[{{"text":"x"}}],"next":{n}}}"#))
-                .unwrap()
-                .next
-        };
-        assert_eq!(next(r#"{"back":true}"#), NextOut::Back);
-        assert!(matches!(
-            next(r#"{"depends":{"on":"b1","then_anyway":"m"}}"#),
-            NextOut::Depends { .. }
-        ));
-        // Only where there's a way to come back from, or a pick to look back on.
-        let schema = |back, depends| {
-            schema_with(&Allow {
-                back,
-                depends,
-                ..Allow::default()
-            })
-            .to_string()
-        };
-        assert!(!schema(false, vec![]).contains("\"back\""));
-        assert!(!schema(false, vec![]).contains("\"depends\""));
-        let s = schema(true, vec![("b7".into(), vec!["Go".into(), "Stay".into()])]);
-        assert!(s.contains("\"back\"") && s.contains("\"b7\""));
-    }
 
     #[test]
     fn a_name_and_colon_in_narration_becomes_the_speaker() {
@@ -1026,33 +758,15 @@ mod tests {
         assert_eq!(b.lines[0].text, "Rain.");
         assert_eq!(b.media, MediaOut::Keep);
         assert!(parse(r#"{"lines":[],"next":"end"}"#).is_err());
-        // "next" comes as a one-key object; the bare word still reads.
-        let b =
-            parse(r#"{"lines":[{"text":"x"}],"media":"keep","next":{"continue":true}}"#).unwrap();
-        assert_eq!(b.next, NextOut::Continue);
-        let b = parse(r#"{"lines":[{"text":"x"}],"media":"keep","next":{"end":true}}"#).unwrap();
-        assert_eq!(b.next, NextOut::End);
-        assert!(parse(r#"{"lines":[{"text":"x"}],"next":{"choices":[]}}"#).is_err());
         let b = parse(
             r#"{"lines":[{"speaker":"Mira","text":"Look."}],"media":{"image":{"caption":"c","prompt":"p"}},"next":{"choices":[{"label":"Go"},{"label":"Stay","likely":0.2}]}}"#,
         )
         .unwrap();
         assert!(matches!(b.media, MediaOut::Image { .. }));
-        assert!(matches!(&b.next, NextOut::Choices(c) if c.options.len() == 2));
         let b = parse(r#"{"lines":[{"text":"x"}],"media":{"reuse":"m1"},"next":{"end_scene":{"summary":"s"}},"state":{"Mira":{"hair":"wet"}}}"#)
             .unwrap();
         assert_eq!(b.media, MediaOut::Reuse("m1".into()));
-        assert_eq!(
-            b.next,
-            NextOut::EndScene {
-                summary: "s".into(),
-                goes_on: None
-            }
-        );
         assert_eq!(b.state["Mira"]["hair"], "wet");
-        let b = parse(r#"{"scene":{"title":"Dock","where":"pier, dusk","who":["Mira"],"point":"meet","ends":"she leaves"},"lines":[{"text":"x"}],"media":"keep","next":"continue"}"#)
-            .unwrap();
-        assert_eq!(b.scene.unwrap().place, "pier, dusk");
     }
 
     /// Every option of every choice point opens with its own key, whatever order a
@@ -1084,31 +798,17 @@ mod tests {
         }
         check(&schema(), "");
         let tight = Allow {
-            choices: false,
-            must_choose: false,
             new_media: false,
-            scene_start: false,
-            end_scene: false,
-            goes_on: vec![],
-            back: false,
-            depends: vec![],
             reuse: Some(vec!["m1".into()]),
             refs: Some(vec![]),
             max_lines: 3,
             must_show: false,
-            end: true,
             deliveries: None,
             sounds: false,
         };
         check(&schema_with(&tight), "");
         let t = schema_with(&tight).to_string();
-        for gone in [
-            "\"choices\"",
-            "\"end_scene\"",
-            "\"scene\"",
-            "\"image\"",
-            "\"video\"",
-        ] {
+        for gone in ["\"image\"", "\"video\""] {
             assert!(!t.contains(gone), "{gone} should be left out");
         }
         assert!(t.contains("\"enum\":[\"m1\"]"));
@@ -1139,18 +839,5 @@ mod tests {
         }
         let refs = find_refs(&r).expect("image refs in the schema");
         assert_eq!(refs["items"]["enum"], json!(["m7"]), "{refs}");
-        // A scene's opening beat writes its plan and can't end it.
-        let open = schema_with(&Allow {
-            scene_start: true,
-            ..Allow::default()
-        });
-        assert!(
-            open["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("scene"))
-        );
-        assert!(!open.to_string().contains("end_scene"));
-        assert!(schema().to_string().contains("end_scene"));
     }
 }

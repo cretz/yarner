@@ -1,13 +1,13 @@
 # yarner
 
-Make interactive stories, movies and radio stations with AI models on your own GPU.
+Make interactive stories, movies, radio stations and chats with AI models on your own GPU.
 
 Generation runs on [thinfer](https://github.com/cretz/thinfer), and everything yarner
 stores is encrypted.
 
 Early days: expect rough edges.
 
-## The three kinds
+## The four kinds
 
 ### Story
 
@@ -32,6 +32,15 @@ A station that plays songs made for it (experimental).
 
 1. In Setup, describe the vibe. Add a recording to copy the sound of, if you like.
 2. **Listen**: rate songs, request new ones, and replay any from the library.
+
+### Chat
+
+Chat with people you make up, one or a group, by text or as if you were there (experimental).
+
+1. In Setup, describe the situation, who you are, and who you chat with.
+2. **Start a chat**: as many as you like from one setup, each kept.
+3. Ask for pictures and videos as you go. **Photo chat** keeps a live picture of them above
+   the messages.
 
 ## Run it
 

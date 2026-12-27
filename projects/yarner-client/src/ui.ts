@@ -279,27 +279,53 @@ export function layer(render: (close: Fn) => Node, onClose?: Fn): Fn {
   return entry.close;
 }
 
-/** A centered dialog layer with a title bar. */
-export function modal(title: string, body: (close: Fn) => Child, cls = ""): Fn {
-  return layer((close) =>
-    h(
-      "div",
-      {
-        class: "modal-back",
-        onClick: (e: Event) => e.target === e.currentTarget && close(),
-      },
+/**
+ * The bar every place has along its top, the same everywhere: room for the menu's button,
+ * its name, its own things, and the way out.
+ */
+export function placeBar(title: string, close: Fn, own: Child = null, props: Props = {}): Node {
+  return h(
+    "header",
+    { class: "place-bar" },
+    h("h2", null, title),
+    own,
+    h("button", { class: "icon close", title: "Close (Esc)", onClick: close, ...props }, "×"),
+  );
+}
+
+/** A dialog that covers the whole screen: nothing of what's under it shows. */
+export interface Cover {
+  /** The menu's button, over it too. */
+  lead?: Node;
+  onClose?: Fn;
+}
+
+/** A centered dialog layer with a title bar (or, as a cover, the whole screen). */
+export function modal(title: string, body: (close: Fn) => Child, cls = "", cover?: Cover): Fn {
+  return layer(
+    (close) =>
       h(
         "div",
-        { class: `modal ${cls}`, role: "dialog", "aria-modal": "true", "aria-label": title },
+        {
+          class: cover ? "modal-back cover" : "modal-back",
+          onClick: (e: Event) => !cover && e.target === e.currentTarget && close(),
+        },
         h(
-          "header",
-          null,
-          h("h2", null, title),
-          h("button", { class: "icon close", title: "Close (Esc)", onClick: close }, "×"),
+          "div",
+          { class: `modal ${cls}`, role: "dialog", "aria-modal": "true", "aria-label": title },
+          cover?.lead ?? null,
+          cover
+            ? placeBar(title, close)
+            : h(
+                "header",
+                null,
+                h("h2", null, title),
+                h("button", { class: "icon close", title: "Close (Esc)", onClick: close }, "×"),
+              ),
+          h("div", { class: "modal-body" }, body(close)),
         ),
-        h("div", { class: "modal-body" }, body(close)),
       ),
-    ),
+    cover?.onClose,
   );
 }
 

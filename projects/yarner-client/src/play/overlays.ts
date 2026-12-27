@@ -1,8 +1,19 @@
 // Play overlays: history, save, load and preferences. Plus the shared saves grid.
 
+import { applyTextSize, textSize } from "../look.ts";
 import type { HistoryEntry, PlayView, Save } from "../api.ts";
 import type { Source } from "../source.ts";
-import { action, fmtDate, h, modal, signal, toast, untrack, type Signal } from "../ui.ts";
+import {
+  action,
+  fmtDate,
+  h,
+  modal,
+  signal,
+  toast,
+  untrack,
+  type Cover,
+  type Signal,
+} from "../ui.ts";
 
 export interface Prefs {
   /** Characters per second; at TEXT_INSTANT and above, lines appear at once. */
@@ -23,6 +34,8 @@ export interface Prefs {
   sounds: boolean;
   /** How loud, 0 to 1. */
   volume: number;
+  /** The map shows everything, spoilers and all (its own switch). */
+  map_all: boolean;
 }
 
 export const TEXT_INSTANT = 200;
@@ -37,6 +50,7 @@ export const DEFAULT_PREFS: Prefs = {
   voices: true,
   sounds: true,
   volume: 0.8,
+  map_all: false,
 };
 
 export function readPrefs(raw: unknown): Prefs {
@@ -124,7 +138,33 @@ export function openLoadInPlay(src: Source, play: string, apply: (v: PlayView, s
   );
 }
 
-export function openPrefs(src: Source, prefs: Signal<Prefs>) {
+function textSizeRow(): Node {
+  return h(
+    "label",
+    null,
+    h("span", null, "Text size (everywhere, on this device)"),
+    h("input", {
+      type: "range",
+      name: "text_size",
+      min: 70,
+      max: 150,
+      step: 5,
+      value: () => String(textSize.get()),
+      onInput: (e: Event) => {
+        textSize.set(Number((e.target as HTMLInputElement).value));
+        applyTextSize();
+      },
+    }),
+    h("small", null, () => `${textSize.get()}%`),
+  );
+}
+
+/** Where there are no other preferences: only how large the text is. */
+export function openTextSize(cover?: Cover) {
+  return modal("Text size", () => h("div", { class: "prefs" }, textSizeRow()), "", cover);
+}
+
+export function openPrefs(src: Source, prefs: Signal<Prefs>, cover: Cover): () => void {
   const set = <K extends keyof Prefs>(k: K, v: Prefs[K]) => {
     const next = { ...prefs.peek(), [k]: v };
     prefs.set(next);
@@ -149,83 +189,88 @@ export function openPrefs(src: Source, prefs: Signal<Prefs>) {
       checked: () => prefs()[k],
       onChange: (e: Event) => set(k, (e.target as HTMLInputElement).checked),
     });
-  modal("Preferences", () =>
-    h(
-      "div",
-      { class: "prefs" },
+  return modal(
+    "Preferences",
+    () =>
       h(
-        "label",
-        null,
-        h("span", null, "Text speed"),
-        range("text_speed", 10, TEXT_INSTANT, 5),
-        h("small", null, () =>
-          prefs().text_speed >= TEXT_INSTANT ? "instant" : `${prefs().text_speed} chars/s`,
+        "div",
+        { class: "prefs" },
+        textSizeRow(),
+        h(
+          "label",
+          null,
+          h("span", null, "Text speed"),
+          range("text_speed", 10, TEXT_INSTANT, 5),
+          h("small", null, () =>
+            prefs().text_speed >= TEXT_INSTANT ? "instant" : `${prefs().text_speed} chars/s`,
+          ),
+        ),
+        h(
+          "label",
+          null,
+          h("span", null, "Auto-forward speed"),
+          range("auto_speed", 1, 10, 1),
+          h("small", null, () => `${prefs().auto_speed} / 10`),
+        ),
+        h(
+          "label",
+          { class: "check" },
+          check("skip_unseen"),
+          h("span", null, "Skip text I haven't read yet"),
+        ),
+        h(
+          "label",
+          null,
+          h("span", null, "Dialogue box"),
+          h("input", {
+            type: "range",
+            name: "box_opacity",
+            min: 0,
+            max: 1,
+            step: 0.05,
+            value: () => String(prefs().box_opacity),
+            onInput: (e: Event) => set("box_opacity", Number((e.target as HTMLInputElement).value)),
+          }),
+          h("small", null, () => `${Math.round(prefs().box_opacity * 100)}% opaque`),
+        ),
+        h(
+          "label",
+          { class: "check" },
+          check("show_ready"),
+          h("span", null, "Show readiness indicators"),
+        ),
+        h("label", { class: "check" }, check("name_saves"), h("span", null, "Name saves")),
+        h("label", { class: "check" }, check("loop_videos"), h("span", null, "Loop videos")),
+        h("label", { class: "check" }, check("voices"), h("span", null, "Voices")),
+        h(
+          "label",
+          { class: "check" },
+          check("sounds"),
+          h("span", null, "Sounds (effects, background, video sound)"),
+        ),
+        h(
+          "label",
+          null,
+          h("span", null, "Volume"),
+          h("input", {
+            type: "range",
+            name: "volume",
+            min: 0,
+            max: 1,
+            step: 0.05,
+            value: () => String(prefs().volume),
+            onInput: (e: Event) => set("volume", Number((e.target as HTMLInputElement).value)),
+          }),
+          h("small", null, () => `${Math.round(prefs().volume * 100)}%`),
+        ),
+        h(
+          "p",
+          { class: "muted small" },
+          "Keys: Space / Enter / click to go on, Backspace or scroll up to go back, hold Ctrl to skip, A auto, H hide, F fullscreen, M map, E edit, Esc close.",
         ),
       ),
-      h(
-        "label",
-        null,
-        h("span", null, "Auto-forward speed"),
-        range("auto_speed", 1, 10, 1),
-        h("small", null, () => `${prefs().auto_speed} / 10`),
-      ),
-      h(
-        "label",
-        { class: "check" },
-        check("skip_unseen"),
-        h("span", null, "Skip text I haven't read yet"),
-      ),
-      h(
-        "label",
-        null,
-        h("span", null, "Dialogue box"),
-        h("input", {
-          type: "range",
-          name: "box_opacity",
-          min: 0,
-          max: 1,
-          step: 0.05,
-          value: () => String(prefs().box_opacity),
-          onInput: (e: Event) => set("box_opacity", Number((e.target as HTMLInputElement).value)),
-        }),
-        h("small", null, () => `${Math.round(prefs().box_opacity * 100)}% opaque`),
-      ),
-      h(
-        "label",
-        { class: "check" },
-        check("show_ready"),
-        h("span", null, "Show readiness indicators"),
-      ),
-      h("label", { class: "check" }, check("name_saves"), h("span", null, "Name saves")),
-      h("label", { class: "check" }, check("loop_videos"), h("span", null, "Loop videos")),
-      h("label", { class: "check" }, check("voices"), h("span", null, "Voices")),
-      h(
-        "label",
-        { class: "check" },
-        check("sounds"),
-        h("span", null, "Sounds (effects, background, video sound)"),
-      ),
-      h(
-        "label",
-        null,
-        h("span", null, "Volume"),
-        h("input", {
-          type: "range",
-          name: "volume",
-          min: 0,
-          max: 1,
-          step: 0.05,
-          value: () => String(prefs().volume),
-          onInput: (e: Event) => set("volume", Number((e.target as HTMLInputElement).value)),
-        }),
-        h("small", null, () => `${Math.round(prefs().volume * 100)}%`),
-      ),
-      h(
-        "p",
-        { class: "muted small" },
-        "Keys: Space / Enter / click to go on, Backspace or scroll up to go back, hold Ctrl to skip, A auto, H hide, F fullscreen, M map, E edit, Esc close.",
-      ),
-    ),
+    "",
+    cover,
   );
 }
 
@@ -358,5 +403,80 @@ export function slotGrid(
         ),
       ),
     ),
+  );
+}
+
+/**
+ * Steer: a direction for the whole story (or its pictures) from now on; steering again
+ * replaces it. Screens already written stay as they are.
+ */
+export function openSteer(src: Source, cover: Cover): (() => void) | null {
+  const steerEd = src.edit;
+  if (!steerEd) return null;
+  const text = signal("");
+  const span = signal<"story" | "pictures">("story");
+  const opt = (v: "story" | "pictures", label: string) =>
+    h(
+      "label",
+      { class: "check" },
+      h("input", {
+        type: "radio",
+        name: "steer-span",
+        checked: () => span() === v,
+        onChange: () => span.set(v),
+      }),
+      h("span", null, label),
+    );
+  return modal(
+    "Steer the story",
+    (close) =>
+      h(
+        "form",
+        {
+          class: "form",
+          onSubmit: (e: Event) => e.preventDefault(),
+        },
+        h("textarea", {
+          name: "steer",
+          rows: 3,
+          placeholder: 'Where should it go? e.g. "the keeper starts to trust the stranger"',
+          value: () => text(),
+          onInput: (e: Event) => text.set((e.target as HTMLTextAreaElement).value),
+          onKeyDown: (e: KeyboardEvent) => e.stopPropagation(),
+        }),
+        h(
+          "div",
+          { class: "radios" },
+          opt("story", "The story"),
+          opt("pictures", "Pictures and video"),
+        ),
+        h("p", { class: "muted small" }, () =>
+          span() === "pictures"
+            ? 'Added word for word to every picture and video made from now on, e.g. "she looks straight at the viewer". Steering pictures again replaces it.'
+            : "For everything written from now on, anywhere in the story. Screens already written stay. Steering again replaces it.",
+        ),
+        action(
+          "Steer",
+          async () => {
+            const t = text().trim();
+            // The whole story, from now on.
+            await steerEd.setPrompt(
+              span() === "pictures" ? "pictures" : "steer",
+              t,
+              null,
+              "from_here",
+            );
+            toast(
+              span() === "pictures"
+                ? "Every picture and video from now on will have that."
+                : "The story will go that way from now on.",
+            );
+            close();
+          },
+          { class: "primary", type: "submit", disabled: () => !text().trim() },
+        ),
+      ),
+    "",
+    cover,
   );
 }

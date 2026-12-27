@@ -1,15 +1,9 @@
 // The play screen: scene, dialog box with typewriter reveal, choices, quick menu, skip and
 // auto, keyboard, and the doors to history / saves / prefs / map / edit mode.
 
-import {
-  generatorOn,
-  type AdvanceResult,
-  type PlayView,
-  type QueueEntry,
-  type Writing,
-} from "../api.ts";
+import { generatorOn, type AdvanceResult, type MapNode, type PlayView } from "../api.ts";
 import type { Nav } from "../main.ts";
-import { openMap } from "../map.ts";
+import { covered, goToMap, onScreen } from "../menu.ts";
 import type { Source } from "../source.ts";
 import {
   action,
@@ -18,7 +12,6 @@ import {
   effect,
   h,
   layerCount,
-  modal,
   onCleanup,
   signal,
   toast,
@@ -26,13 +19,12 @@ import {
   when,
   type Child,
 } from "../ui.ts";
-import { editPanel, queueWakeLock } from "./edit.ts";
+import { editPanel } from "./edit.ts";
 import {
   autoDelay,
   DEFAULT_PREFS,
   openHistory,
   openLoadInPlay,
-  openPrefs,
   openSave,
   readPrefs,
   TEXT_INSTANT,
@@ -156,8 +148,7 @@ export const keyOf = (v: PlayView | null) => (v?.beat ? `${v.beat.id}:${v.beat.e
 const report = (e: unknown) => toast(e instanceof Error ? e.message : String(e), "error");
 
 export function playScreen(src: Source, playId: string, nav: Nav, withEdit = false): Node {
-  // The editing tools only in Play & edit (and only where the story can be edited).
-  const ed = withEdit ? src.edit : null;
+  const ed = src.edit;
   // Lines can only go as far as they're written: a story file, no generator connected, or
   // a story marked finished.
   const fixed = () => src.kind === "bundle" || !generatorOn() || !!view()?.finished;
@@ -170,11 +161,9 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
   const skipHeld = signal(false);
   const auto = signal(false);
   const hidden = signal(false);
-  const editing = signal(false);
-  queueWakeLock(editing);
+  const editing = signal(withEdit && !!ed);
+  effect(() => nav.mark({ to: "play", play: playId, edit: editing() }));
   const prefs = signal(DEFAULT_PREFS);
-  const queue = signal<QueueEntry[]>([]);
-  const writing = signal<Writing | null>(null);
   const setupTick = signal(0);
   const favored = signal<number | null>(null);
   let pendingExit: number | null = null;
@@ -355,9 +344,8 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
 
   onCleanup(
     src.subscribe(playId, (m) => {
-      if (m.type === "queue")
-        return batch(() => (queue.set(m.jobs), writing.set(m.writing ?? null)));
-      if (m.type === "error") return toast(m.message, "error");
+      // (What failed is said over every screen: see `problems.ts`.)
+      if (m.type === "queue" || m.type === "error") return;
       if (m.type === "setup" || m.type === "resync") setupTick.update((x) => x + 1);
       if (m.type === "draft") return;
       // Before the opening: it shows as soon as it's ready. "Before the opening" only once
@@ -468,6 +456,7 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
     const l = line();
     const cps = prefs().text_speed;
     if (!l) return;
+    if (covered()) return;
     if (cps >= TEXT_INSTANT || skipping()) return typed.set(Infinity);
     const len = l.text.length;
     let acc = Math.min(untrack(typed), len);
@@ -512,78 +501,6 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
     return () => clearTimeout(t);
   });
 
-  /**
-   * Steer: a direction for the whole story (or its pictures) from now on; steering again
-   * replaces it. Screens already written stay as they are.
-   */
-  const openSteer = () => {
-    const b = beat();
-    const steerEd = src.edit;
-    if (!b || !steerEd) return;
-    const text = signal("");
-    const span = signal<"story" | "pictures">("story");
-    const opt = (v: "story" | "pictures", label: string) =>
-      h(
-        "label",
-        { class: "check" },
-        h("input", {
-          type: "radio",
-          name: "steer-span",
-          checked: () => span() === v,
-          onChange: () => span.set(v),
-        }),
-        h("span", null, label),
-      );
-    modal("Steer the story", (close) =>
-      h(
-        "form",
-        {
-          class: "form",
-          onSubmit: (e: Event) => e.preventDefault(),
-        },
-        h("textarea", {
-          name: "steer",
-          rows: 3,
-          placeholder: 'Where should it go? e.g. "the keeper starts to trust the stranger"',
-          value: () => text(),
-          onInput: (e: Event) => text.set((e.target as HTMLTextAreaElement).value),
-          onKeyDown: (e: KeyboardEvent) => e.stopPropagation(),
-        }),
-        h(
-          "div",
-          { class: "radios" },
-          opt("story", "The story"),
-          opt("pictures", "Pictures and video"),
-        ),
-        h("p", { class: "muted small" }, () =>
-          span() === "pictures"
-            ? 'Added word for word to every picture and video made from now on, e.g. "she looks straight at the viewer". Steering pictures again replaces it.'
-            : "For everything written from now on, anywhere in the story. Screens already written stay. Steering again replaces it.",
-        ),
-        action(
-          "Steer",
-          async () => {
-            const t = text().trim();
-            // The whole story, from now on.
-            await steerEd.setPrompt(
-              span() === "pictures" ? "pictures" : "steer",
-              t,
-              null,
-              "from_here",
-            );
-            toast(
-              span() === "pictures"
-                ? "Every picture and video from now on will have that."
-                : "The story will go that way from now on.",
-            );
-            close();
-          },
-          { class: "primary", type: "submit", disabled: () => !text().trim() },
-        ),
-      ),
-    );
-  };
-
   const toggleEdit = () => {
     if (!ed) return;
     batch(() => {
@@ -603,18 +520,23 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
       .then(() => lock?.call(screen.orientation, w >= hh ? "landscape" : "portrait"))
       .catch(() => {});
   };
-  const showMap = () =>
-    openMap(src, playId, {
-      editing: editing(),
-      seenJump: !!src.edit,
-      frame: view()?.frame,
-      pick: async (n) => {
-        if (editing() && ed) await load(ed.jump(playId, n.id));
-        else if (n.path_index != null) await rewind(n.path_index);
-        // Seen on another route: there, as if that way had been taken.
-        else if (n.seen && src.edit) await load(src.edit.jump(playId, n.id));
-      },
-    });
+  /** To a screen picked on the map: here, without leaving this playthrough. */
+  const visit = async (n: MapNode, edit: boolean) => {
+    // Off the path taken: there, as if that way had been taken.
+    if (n.path_index != null && !editing()) await rewind(n.path_index);
+    else if (ed) await load(ed.jump(playId, n.id));
+    if (edit) editing.set(true);
+  };
+
+  const showMap = () => void goToMap(src, nav, "story");
+
+  onScreen({
+    play: playId,
+    visit,
+    prefs,
+    edit: () => !editing.peek() && toggleEdit(),
+    base: () => editing.set(false),
+  });
 
   const onKey = (e: KeyboardEvent) => {
     if ((e.target as HTMLElement).closest?.("input, textarea, select, [contenteditable]")) return;
@@ -700,6 +622,17 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
   const au = sound(src.mediaUrl.bind(src));
   onCleanup(() => au.dispose());
   effect(() => au.setVolume(prefs().volume));
+  effect(() => au.hold(covered()));
+  effect(() => {
+    const v = sc.video();
+    if (!v || !covered()) return;
+    // One just loaded was about to start by itself.
+    const was = !v.paused || (v.autoplay && !v.currentTime);
+    v.pause();
+    return () => {
+      if (was && v.isConnected) void v.play().catch(() => {});
+    };
+  });
   let spokenAt = "";
   effect(() => {
     const k = key();
@@ -975,23 +908,7 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
           batch(() => (lineIdx.set(Math.min(s.line!, n - 1)), typed.set(Infinity)));
       }),
     ),
-    qbtn("Prefs", () => openPrefs(src, prefs)),
-    qbtn("Map", showMap, { title: "Story map (M)" }),
-    // Steering is for anyone with a generator (Play & edit or not): one tool, not two.
-    () =>
-      src.edit && !fixed()
-        ? qbtn("Steer…", () => openSteer(), {
-            title: "Steer the story or its pictures from here",
-          })
-        : null,
-    ed
-      ? qbtn("Edit", toggleEdit, {
-          "class:on": editing,
-          title: "Edit mode (E)",
-        })
-      : null,
     qbtn("Hide", () => hidden.set(true), { title: "Hide the interface (H)" }),
-    qbtn("Home", () => nav.go({ to: "home" }), { title: "Story home" }),
   );
 
   const dialog = h(
@@ -1237,14 +1154,10 @@ export function playScreen(src: Source, playId: string, nav: Nav, withEdit = fal
       () =>
         editPanel({
           edit: ed!,
-          info: () => src.info(),
           play: playId,
           view,
           load,
-          queue,
-          writing,
           setupTick,
-          map: showMap,
           close: () => editing.set(false),
         }),
     ),

@@ -53,12 +53,15 @@ pub const MEDIA_PROMPT: &str = "media";
 
 /// The author's steer from play ("where the story goes from here on").
 pub const STEER_PROMPT: &str = "steer";
+/// The story's outline as the author rewrote it: it stands from its beat on, until the
+/// storyteller, going on from it, writes it again (see [`crate::script::outline_at`]).
+pub const OUTLINE_PROMPT: &str = "outline";
 /// The author's direction for pictures and video from play ("she looks at the viewer"),
 /// added word for word to every picture and video prompt from its beat on.
 pub const PICTURE_PROMPT: &str = "pictures";
 
 /// Used when the author hasn't written their own [`MEDIA_PROMPT`].
-pub const DEFAULT_MEDIA_GUIDE: &str = "Pictures carry this story: change the picture whenever the place, the moment, the framing or who is in view changes, usually every 2 or 3 beats. Show an earlier picture again whenever the place, who is in it and the framing are unchanged; make a new one only when something visible changes. In conversations, cut between shots of each speaker: reuse an earlier shot that fits, or make a new one when none does, or when an expression changes. Show the moment, not a posed portrait: anyone in the shot is caught in the middle of this beat, with a clear expression, where they look, their body language, and what they are doing and with whom. The viewer sees through the player's eyes: whoever speaks to the player looks straight at the viewer. Write every picture and video prompt in rich, concrete detail, since the picture model knows nothing of the story: who or what is in it and exactly how they look, their pose, expression and action, the place and its details, time of day and light, the mood, and the framing (close-up, medium or wide shot, angle). Every new picture must look clearly different from the recent ones, never a near copy: change the camera angle and distance (close-up, over the shoulder, low or high angle, wide), the facial expression, the pose and gesture, who is in focus, or the light. Draw everyone as the state sheet says they look now (clothes, hair, what they carry, any visible state), and describe it every time. Use a video only for the biggest moments, whose motion a still can't carry: something breaking, arriving, transforming, a chase, a big reveal; describe what moves and how, from start to end. Videos are very rare: at most one every 15 or 20 beats, many scenes have none, never for people just talking; when in doubt, use a picture.";
+pub const DEFAULT_MEDIA_GUIDE: &str = "Pictures carry this story: change the picture whenever the place, the moment, the framing or who is in view changes, usually every 2 or 3 beats. Show an earlier picture again only while what it shows is still going on (cutting back to someone in a conversation who hasn't moved or changed); once anyone has done something, moved or changed, it's in the past, and this moment needs its own. Show the moment, not a posed portrait: anyone in the shot is caught in the middle of this beat, with a clear expression, where they look, their body language, and what they are doing and with whom. The viewer sees through the player's eyes: whoever speaks to the player looks straight at the viewer. Write every picture and video prompt in rich, concrete detail, since the picture model knows nothing of the story: who or what is in it and exactly how they look, their pose, expression and action, the place and its details, time of day and light, the mood, and the framing (close-up, medium or wide shot, angle). Every new picture must look clearly different from the recent ones, never a near copy: change the camera angle and distance (close-up, over the shoulder, low or high angle, wide), the facial expression, the pose and gesture, who is in focus, or the light. Draw everyone as the state sheet says they look now (clothes, hair, what they carry, any visible state), and describe it every time. Use a video only for the biggest moments, whose motion a still can't carry: something breaking, arriving, transforming, a chase, a big reveal; describe what moves and how, from start to end. Videos are very rare: at most one every 15 or 20 beats, many scenes have none, never for people just talking; when in doubt, use a picture.";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RefImage {
@@ -198,6 +201,8 @@ pub enum Kind {
     Movie,
     /// A station: songs made one after another from its vibe, kept in its library.
     Radio,
+    /// A chat scenario: its cast and situation, and the chats started from it.
+    Chat,
 }
 
 /// A project's settings: what both kinds have (models, size), and each kind's own
@@ -234,6 +239,8 @@ pub struct Settings {
     pub movie: MovieSettings,
     #[serde(flatten)]
     pub radio: RadioSettings,
+    #[serde(flatten)]
+    pub chat: crate::chat::ChatSettings,
     /// Saved before kinds were fixed: a movie was a story with this switched on. Read
     /// only (see [`Graph::kind`]).
     #[serde(default, rename = "movie", skip_serializing)]
@@ -451,6 +458,7 @@ impl Default for Settings {
             story: StorySettings::default(),
             movie: MovieSettings::default(),
             radio: RadioSettings::default(),
+            chat: Default::default(),
             legacy_movie: false,
         }
     }
@@ -636,6 +644,9 @@ pub struct Choice {
     /// What comes of it, as planned when it was offered: its own way, until the ways meet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub way: Option<String>,
+    /// What stays of it for later scenes (what someone will remember, what they have now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaves: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -772,7 +783,19 @@ pub struct Beat {
     /// The turn that wrote it and its reply, as they were (the conversation is rebuilt
     /// from them, see `turn`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arc_chat: Option<(String, String)>,
+    pub arc_chat: Option<Box<(String, String)>>,
+    /// The story from this scene to its end, scene by scene, with its forks (written
+    /// before the scene, whenever what stood no longer fits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<String>,
+    /// The scene from here on, moment by moment (written with `arc`, or for a way of the
+    /// reader's own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<Box<crate::script::Script>>,
+    /// Which moment of the script it is (see [`crate::script::Script`]): the moment, then
+    /// for each way it's on the option and the moment there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moment: Vec<usize>,
     /// It ends its scene (`summary` is the scene's summary); what follows opens the next.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ends_scene: bool,
@@ -972,6 +995,12 @@ pub struct Made {
     /// How long the take on screen took to make (seconds, from sending it to made).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took_secs: Option<f32>,
+    /// When the take on screen was finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// It failed and the author goes on without it (till then the story waits for them).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without: bool,
 }
 
 impl Made {
@@ -1059,6 +1088,19 @@ pub enum Record {
     },
     /// A listener's request for a song.
     Request(SongRequest),
+    /// A chat started, where it stands, its turns, and what's remembered of it.
+    Chat(crate::chat::ChatStart),
+    ChatState(crate::chat::ChatState),
+    ChatTurn(crate::chat::ChatTurn),
+    ChatMemory(crate::chat::ChatMemory),
+    /// A chat deleted, with everything in it.
+    ChatGone {
+        id: String,
+    },
+    /// Media deleted for good.
+    MediaGone {
+        ids: Vec<MediaId>,
+    },
 }
 
 /// The folded graph.
@@ -1084,6 +1126,8 @@ pub struct Graph {
     pub songs: Vec<Song>,
     /// A station's requests (one is done once a song names it).
     pub requests: Vec<SongRequest>,
+    /// A scenario's chats.
+    pub chats: crate::chat::Chats,
 }
 
 impl Graph {
@@ -1142,6 +1186,18 @@ impl Graph {
             Record::Media(m) => {
                 self.media.insert(m.id.clone(), m);
             }
+            Record::Chat(c) => {
+                self.chats.starts.insert(c.id.clone(), c);
+            }
+            Record::ChatState(s) => {
+                self.chats.states.insert(s.id.clone(), s);
+            }
+            Record::ChatTurn(t) => self.chats.add_turn(t),
+            Record::ChatMemory(m) => {
+                self.chats.memories.insert(m.turn.clone(), m);
+            }
+            Record::ChatGone { id } => self.chats.forget(&id),
+            Record::MediaGone { ids } => self.media.retain(|id, _| !ids.contains(id)),
         }
     }
 
@@ -1190,6 +1246,41 @@ impl Graph {
     }
 
     /// Every beat reachable from the root through current-epoch exits.
+    /// What was given up on for a screen (or a song) and the author hasn't said what to do
+    /// about, oldest first.
+    pub fn given_up(&self) -> Vec<&Media> {
+        let failed = |m: &&Media| m.status == MediaStatus::Failed && !m.made.without;
+        if !self.media.values().any(|m| failed(&m)) {
+            return vec![];
+        }
+        let live = self.reachable();
+        let mut v: Vec<&Media> = self
+            .media
+            .values()
+            .filter(failed)
+            .filter(|m| match m.kind {
+                MediaKind::Music => self.songs.iter().any(|s| s.media == m.id),
+                _ => m.beat.as_ref().is_some_and(|b| {
+                    live.contains(b)
+                        // Its screen still shows or plays it (not from before a rewrite).
+                        && self.beats.get(b).is_some_and(|b| {
+                            matches!(&b.show, Show::New { media } | Show::Reuse { media } if *media == m.id)
+                                || b.audio().any(|a| *a == m.id)
+                        })
+                }),
+            })
+            .collect();
+        v.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+        v
+    }
+
+    /// Nothing more is made ahead: something failed for good and the author has yet to
+    /// say what to do (2026-12-25 alpha: a story went on over black screens). A station
+    /// has its own rule (`radio::failing`); a chat goes on around what failed.
+    pub fn stopped(&self) -> bool {
+        !matches!(self.kind(), Kind::Radio | Kind::Chat) && !self.given_up().is_empty()
+    }
+
     pub fn reachable(&self) -> HashSet<BeatId> {
         let mut seen = HashSet::new();
         let mut stack: Vec<BeatId> = self.openings.clone();
@@ -1237,6 +1328,17 @@ impl Graph {
         media.sort_by_key(|m| m.at);
         out.extend(media.into_iter().cloned().map(Record::Media));
         out.extend(self.songs.iter().cloned().map(Record::Song));
+        // (An export carries no chats: they're the reader's own.)
+        if !drop_pending {
+            let c = &self.chats;
+            out.extend(c.starts.values().cloned().map(Record::Chat));
+            out.extend(c.states.values().cloned().map(Record::ChatState));
+            let mut turns: Vec<&crate::chat::ChatTurn> = c.turns.values().collect();
+            // Turns beside each other stay oldest first.
+            turns.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+            out.extend(turns.into_iter().cloned().map(Record::ChatTurn));
+            out.extend(c.memories.values().cloned().map(Record::ChatMemory));
+        }
         let mut beats: Vec<&Beat> = keep.iter().filter_map(|id| self.beats.get(id)).collect();
         beats.sort_by_key(|b| b.at);
         out.extend(beats.into_iter().cloned().map(Record::Beat));
@@ -1520,6 +1622,39 @@ pub fn sheet_dated(graph: &Graph, path: &[Hop]) -> Sheet {
     sheet_fold(graph, path, true)
 }
 
+/// Write a beat's changes on the sheet. Which attributes got a value (whose, which).
+pub fn write_on(sheet: &mut Sheet, changes: &Sheet) -> Vec<(String, String)> {
+    let mut written = vec![];
+    for (who, attrs) in changes {
+        let key = sheet
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(who) || same_name(k, who))
+            .cloned()
+            .unwrap_or_else(|| who.trim().to_string());
+        if key.is_empty() {
+            continue;
+        }
+        let e = sheet.entry(key.clone()).or_default();
+        for (a, v) in attrs {
+            // Only words name an attribute ("#unknown" came back once).
+            let a = a
+                .trim()
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if v.trim().is_empty() {
+                e.remove(&a);
+            } else if !a.is_empty() {
+                written.push((key.clone(), a.clone()));
+                e.insert(a, v.trim().to_string());
+            }
+        }
+        if e.is_empty() {
+            sheet.remove(&key);
+        }
+    }
+    written
+}
+
 fn sheet_fold(graph: &Graph, path: &[Hop], dated: bool) -> Sheet {
     let mut out = Sheet::new();
     // Where each value was last written (its index on the path).
@@ -1532,32 +1667,8 @@ fn sheet_fold(graph: &Graph, path: &[Hop], dated: bool) -> Sheet {
         let Some(b) = graph.beats.get(&h.beat) else {
             continue;
         };
-        for (who, attrs) in &b.sheet {
-            let key = out
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(who) || same_name(k, who))
-                .cloned()
-                .unwrap_or_else(|| who.trim().to_string());
-            if key.is_empty() {
-                continue;
-            }
-            let e = out.entry(key.clone()).or_default();
-            for (a, v) in attrs {
-                // Only words name an attribute ("#unknown" came back once).
-                let a = a
-                    .trim()
-                    .trim_start_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase();
-                if v.trim().is_empty() {
-                    e.remove(&a);
-                } else if !a.is_empty() {
-                    at.insert((key.clone(), a.clone()), i);
-                    e.insert(a, v.trim().to_string());
-                }
-            }
-            if e.is_empty() {
-                out.remove(&key);
-            }
+        for written in write_on(&mut out, &b.sheet) {
+            at.insert(written, i);
         }
     }
     if dated && let Some(now) = scene_start(graph, path) {
@@ -1606,7 +1717,6 @@ pub fn now_of(sheet: &Sheet, name: &str) -> Vec<String> {
                 .map(|(k, v)| format!("{k}: {v}")),
         );
     }
-    out.truncate(10);
     out
 }
 
@@ -1826,14 +1936,17 @@ pub fn forks(graph: &Graph, path: &[Hop]) -> (Vec<Fork>, Vec<Fork>) {
         let Some(b) = graph.beats.get(&h.beat) else {
             continue;
         };
-        if b.ends_scene {
-            close(&mut open, &mut met, 0);
-        } else if let Some(i) = b
+        // (A scene's end alone doesn't close them: a way may have a scene of its own.)
+        if let Some(i) = b
             .back
             .as_ref()
             .and_then(|f| open.iter().position(|o| &o.beat == f))
         {
             close(&mut open, &mut met, i);
+        }
+        // An ending gone on from: a story of its own from there.
+        if b.kept_going {
+            open.clear();
         }
         let Some(exit) = h.exit else { continue };
         let mut way = String::new();
@@ -2161,6 +2274,9 @@ mod tests {
             kept_going: false,
             arc: None,
             arc_chat: None,
+            outline: None,
+            script: None,
+            moment: vec![],
             back: None,
             clip: None,
             took_secs: None,
@@ -2205,6 +2321,7 @@ mod tests {
                     likely: None,
                     lasting: (*l == "leave").then_some(true),
                     way: None,
+                    leaves: None,
                 })
                 .collect(),
             meets: Some(meets.into()),
@@ -2329,6 +2446,7 @@ mod tests {
                     likely: None,
                     lasting: None,
                     way: None,
+                    leaves: None,
                 },
                 Choice {
                     own: false,
@@ -2336,6 +2454,7 @@ mod tests {
                     likely: None,
                     lasting: None,
                     way: None,
+                    leaves: None,
                 },
             ],
             meets: None,
@@ -2379,6 +2498,7 @@ mod tests {
                     likely: None,
                     lasting: None,
                     way: None,
+                    leaves: None,
                 },
                 Choice {
                     own: false,
@@ -2386,6 +2506,7 @@ mod tests {
                     likely: None,
                     lasting: None,
                     way: None,
+                    leaves: None,
                 },
             ],
             meets: None,

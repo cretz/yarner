@@ -5,13 +5,18 @@ import { checkServer, onLocked, StoryApi } from "./api.ts";
 import { movieScreen } from "./play/movie.ts";
 import { playScreen } from "./play/play.ts";
 import { clearThumbs } from "./map.ts";
+import { dropCovers, exitCovers, leave, menuButton } from "./menu.ts";
+import { problemsNotice } from "./problems.ts";
 import type { Kind } from "./api.ts";
+import { chatScreen } from "./screens/chat.ts";
+import { chatHomeScreen, chatSetupScreen } from "./screens/chat-setup.ts";
 import { homeScreen } from "./screens/home.ts";
 import { movieHomeScreen } from "./screens/movie-home.ts";
 import { movieSetupScreen } from "./screens/movie-setup.ts";
 import { radioHomeScreen, radioScreen, radioSetupScreen } from "./screens/radio.ts";
 import { setupScreen } from "./screens/setup.ts";
 import { titleScreen } from "./screens/title.ts";
+import { applyTextSize } from "./look.ts";
 import type { Source } from "./source.ts";
 import { h, signal, untrack } from "./ui.ts";
 
@@ -19,7 +24,7 @@ export type Route =
   | { to: "title"; msg?: string }
   | { to: "home" }
   | { to: "setup" }
-  /** `edit`: with the editing tools (Play & edit); otherwise just playing. */
+  /** The game screen. `edit`: with the editing panel open. */
   | { to: "play"; play: string; edit?: boolean };
 
 export interface Nav {
@@ -30,11 +35,20 @@ export interface Nav {
   openSource(s: Source, then?: Route): void;
   /** Lock the story and go back to the title screen. */
   lock(): Promise<void>;
+  /** Say where this screen is now in the address (nothing is rebuilt). */
+  mark(r: Route): void;
   readonly src: Source | null;
+  readonly at: Route;
+  /** The game screen last open: where every other place exits to. */
+  readonly game: GameRoute | null;
 }
+export type GameRoute = Extract<Route, { to: "play" }>;
+
+applyTextSize();
 
 const KEY = "yarner.handle";
 let src: Source | null = null;
+let game: GameRoute | null = null;
 const route = signal<Route>({ to: "title" });
 
 function hashOf(r: Route): string {
@@ -60,9 +74,19 @@ const nav: Nav = {
   get src() {
     return src;
   },
+  get at() {
+    return route.peek();
+  },
+  get game() {
+    return game;
+  },
+  mark(r) {
+    if (location.hash !== hashOf(r)) history.replaceState(null, "", hashOf(r));
+  },
   go(r) {
     if (r.to !== "title" && !src) r = { to: "title" };
     if (location.hash !== hashOf(r)) history.pushState(null, "", hashOf(r));
+    if (r.to === "play") game = { to: "play", play: r.play };
     route.set(r);
   },
   open(handle, then = { to: "home" }) {
@@ -76,11 +100,13 @@ const nav: Nav = {
       /* storage off: the list lasts until a refresh */
     }
     src = new StoryApi(handle);
+    game = null;
     nav.go(then);
   },
   openSource(s, then = { to: "home" }) {
     sessionStorage.removeItem(KEY);
     src = s;
+    game = null;
     nav.go(then);
   },
   async lock() {
@@ -108,6 +134,8 @@ function forget() {
   // A read-only story only lives in this tab: closing it frees its memory.
   if (src?.kind === "bundle") void src.lock();
   src = null;
+  game = null;
+  dropCovers();
   clearThumbs();
 }
 
@@ -132,7 +160,11 @@ onLocked((handle) => {
   });
 });
 
-addEventListener("popstate", () => nav.go(src ? parseHash() : { to: "title" }));
+addEventListener("popstate", () => {
+  // Back, with the menu or a place over the screen: that's what closes.
+  if (exitCovers()) return history.pushState(null, "", hashOf(route.peek()));
+  nav.go(src ? parseHash() : { to: "title" });
+});
 
 function screen(r: Route): Node {
   if (r.to === "title" || !src) return titleScreen(nav, r.to === "title" ? r.msg : undefined);
@@ -143,17 +175,21 @@ function screen(r: Route): Node {
       story: () => setupScreen(s, nav),
       movie: () => movieSetupScreen(s, nav),
       radio: () => radioSetupScreen(s, nav),
+      chat: () => chatSetupScreen(s, nav),
     });
   if (r.to === "play")
     return byKind(s, {
       story: () => playScreen(s, r.play, nav, !!r.edit),
       movie: () => movieScreen(s, r.play, nav, !!r.edit),
-      radio: () => radioScreen(s, r.play, nav),
+      radio: () => radioScreen(s, r.play),
+      // (The place is one of its chats.)
+      chat: () => chatScreen(s, nav, r.play),
     });
   return byKind(s, {
     story: () => homeScreen(s, nav),
     movie: () => movieHomeScreen(s, nav),
     radio: () => radioHomeScreen(s, nav),
+    chat: () => chatHomeScreen(s, nav),
   });
 }
 
@@ -171,13 +207,26 @@ function kindOf(s: Source): Promise<Kind> {
   return k;
 }
 
+/** Go there, what's typed on this screen saved first. */
+async function leaveTo(r: Route) {
+  await leave();
+  nav.go(r);
+}
+
 /** The screen for the open project's kind (nothing until it's known). */
 function byKind(s: Source, screens: Record<Kind, () => Node>): Node {
   const kind = signal<Kind | null>(null);
   void kindOf(s).then(kind.set);
   return h("div", { class: "contents" }, () => {
     const k = kind();
-    return k ? untrack(screens[k]) : null;
+    if (!k) return null;
+    return untrack(() => {
+      return [
+        screens[k](),
+        menuButton(s, nav, k),
+        problemsNotice(s, () => void leaveTo({ to: "setup" })),
+      ];
+    });
   });
 }
 

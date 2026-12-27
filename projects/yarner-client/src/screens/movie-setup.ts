@@ -6,7 +6,8 @@ import { pausedBanner } from "../gpu.ts";
 import { movieKeep, needPicturesNote, unpictured } from "../keep.ts";
 import type { Settings, SetupView, StoryInfo } from "../api.ts";
 import type { Nav } from "../main.ts";
-import { authorPlay, openNewFromSetup } from "./home.ts";
+import { onScreen, pageBar } from "../menu.ts";
+import { authorPlay } from "./home.ts";
 import {
   directionsCard,
   keepUnsaved,
@@ -27,7 +28,7 @@ import { action, h, onCleanup, signal, toast, untrack, when, type Signal } from 
 const MOVIE_MODELS: ModelField[] = [
   ["text_model", "Text model (writes the plan and every clip)", (m) => m.kind === "text"],
   ["video_ref_model", "Video model", (m) => m.kind === "video" && m.max_refs > 0],
-  ["image_model", "Picture model (reference pictures)", (m) => m.kind === "image"],
+  ["image_model", "Picture model (reference pictures)", (m) => m.kind === "image" && !m.min_refs],
   [
     "image_edit_model",
     "Picture model with references (reference pictures from others)",
@@ -72,56 +73,45 @@ export function movieSetupScreen(src: Source, nav: Nav): Node {
       toast(needPicturesNote(missing), "error");
       return;
     }
-    nav.go({ to: "play", play: await authorPlay(src), edit: true });
+    nav.go({ to: "play", play: await authorPlay(src) });
   };
 
+  onScreen({ leave: saveSetup });
+  const bar = pageBar(
+    src,
+    nav,
+    "movie",
+    "Setup",
+    action("Watch the movie", watch, {
+      class: "primary",
+      name: "start",
+      title: "Watch it as it's made: clips are written and filmed just ahead of you",
+    }),
+  );
   return h(
     "div",
-    { class: "page setup" },
+    { class: "place" },
+    bar,
     h(
-      "header",
-      { class: "page-head" },
-      action("‹ Movie home", async () => (await saveSetup(), nav.go({ to: "home" })), {
-        class: "link",
-      }),
-      h("h1", null, "Setup"),
-      h("span", { class: "grow" }),
-      h(
-        "button",
-        {
-          class: "link",
-          name: "new-from-setup",
-          title: "Start over in a new movie with this setup (this one stays)",
-          onClick: () =>
-            saveSetup().then(
-              () => openNewFromSetup(src, nav, info()?.title ?? "", "movie"),
-              (e: Error) => toast(e.message, "error"),
-            ),
-        },
-        "New movie from this setup",
-      ),
-      action("Watch the movie", watch, {
-        class: "primary",
-        name: "start",
-        title: "Watch it as it's made: clips are written and filmed just ahead of you",
-      }),
+      "div",
+      { class: "page setup" },
+      pausedBanner(),
+      () => {
+        const i = info();
+        return i ? untrack(() => titleField(ed, i)) : null;
+      },
+      // Set the movie up and have it made in the background: all from here.
+      movieKeep(ed, () => src.info(), saveSetup),
+      () => {
+        const v = setup();
+        const missing = v ? unpictured(v) : [];
+        return missing.length
+          ? h("p", { class: "warning need-pictures" }, needPicturesNote(missing))
+          : null;
+      },
+      () => (setup() ? null : h("p", { class: "muted" }, "Loading...")),
+      when(setup, () => body(ed, src, setup as Signal<SetupView>, reload)),
     ),
-    pausedBanner(),
-    () => {
-      const i = info();
-      return i ? untrack(() => titleField(ed, i)) : null;
-    },
-    // Set the movie up and have it made in the background: all from here.
-    movieKeep(ed, () => src.info(), saveSetup),
-    () => {
-      const v = setup();
-      const missing = v ? unpictured(v) : [];
-      return missing.length
-        ? h("p", { class: "warning need-pictures" }, needPicturesNote(missing))
-        : null;
-    },
-    () => (setup() ? null : h("p", { class: "muted" }, "Loading...")),
-    when(setup, () => body(ed, src, setup as Signal<SetupView>, reload)),
   );
 }
 

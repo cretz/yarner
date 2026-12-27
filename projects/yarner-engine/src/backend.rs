@@ -258,6 +258,10 @@ pub enum BackendError {
     /// whole conversation as a new root.
     #[error("session state gone")]
     SessionGone,
+    /// Asked for something the model can't do (no such model, a setting or an input it
+    /// doesn't take): the same request is refused the same way every time.
+    #[error("refused: {0}")]
+    Refused(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -312,6 +316,9 @@ pub struct ModelCaps {
     /// Reference images it takes (0: none) and how a prompt names the n-th
     /// (`{n}` from 1), when it can.
     pub max_refs: u32,
+    /// Reference images it can't do without (an edit model needs one).
+    #[serde(default)]
+    pub min_refs: u32,
     pub ref_tag: Option<String>,
     /// Width and height must be multiples of this; its default size.
     pub size_multiple: u32,

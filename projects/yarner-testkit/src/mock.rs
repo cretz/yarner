@@ -119,6 +119,10 @@ pub struct Stats {
     pub clip_turns: Vec<String>,
     /// Turns that wrote a story's bigger story (before a scene opens).
     pub arc_turns: usize,
+    /// Turns that outlined a whole story.
+    pub outline_turns: usize,
+    /// Each turn that asked for a scene's script, as sent.
+    pub scene_turns: Vec<String>,
     /// A movie's script turns.
     pub script_turns: usize,
     /// A movie's plan turns, as sent (the latest user turn).
@@ -127,6 +131,8 @@ pub struct Stats {
     pub songs: Vec<MusicJob>,
     /// The DJ's turns (its user message), in order.
     pub dj_turns: Vec<String>,
+    /// A chat's turns: the whole conversation as the model reads it, in order.
+    pub chat_turns: Vec<String>,
 }
 
 /// An audio job as the mock saw it.
@@ -230,6 +236,7 @@ struct Q {
     partly: Vec<String>,
     /// Fail this many of the next picture/video jobs.
     fail_media: u32,
+    refuse_media: bool,
     /// Refuse every job, as if the server were unreachable.
     down: bool,
 }
@@ -318,6 +325,11 @@ impl MockThinfer {
     /// The next `n` shot-step replies come back thin (one-word fields).
     pub fn thin_shots(&self, n: u32) {
         self.q.lock().unwrap().thin_shots = n;
+    }
+
+    /// Every picture and video is refused as asked for (a model that can't take it).
+    pub fn refuse_media(&self, on: bool) {
+        self.q.lock().unwrap().refuse_media = on;
     }
 
     /// Fail the next `n` picture/video jobs.
@@ -517,19 +529,33 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                         && req.messages.first().is_some_and(|m| {
                             m.content.starts_with(yarner_engine::movie::SCRIPT_PROMPT)
                         });
-                    let arc_turn = req
-                        .schema
-                        .as_ref()
-                        .is_some_and(|s| s["properties"].get("arc").is_some());
-                    let mut r = if arc_turn {
+                    let arc_turn = req.schema.is_none()
+                        && req
+                            .messages
+                            .last()
+                            .is_some_and(|_| script_ask(&req).is_some());
+                    let outline_turn = req.schema.is_none() && outline_ask(&req);
+                    let chat = chat_writer(&req);
+                    let mut r = if let Some(r) = chat {
                         let mut q = q.lock().unwrap();
-                        q.stats.arc_turns += 1;
-                        let n = q.stats.arc_turns;
+                        let all: Vec<&str> =
+                            req.messages.iter().map(|m| m.content.as_str()).collect();
+                        q.stats.chat_turns.push(all.join("\n"));
+                        r
+                    } else if outline_turn {
+                        q.lock().unwrap().stats.outline_turns += 1;
                         TextResponse {
-                            content: json!({"arc": format!("Bigger story {n}: the oil was sold.")})
-                                .to_string(),
+                            content: "BIGGER STORY\nThe oil was sold.\n\nOUTLINE\n1. The Dock: someone lies.\n   Ends: the lamp is out.\n2. The Light: it is lit, or not.\n   Ends: everyone knows."
+                                .into(),
                             ..Default::default()
                         }
+                    } else if arc_turn {
+                        let mut q = q.lock().unwrap();
+                        q.stats.arc_turns += 1;
+                        if let Some(t) = req.messages.iter().rev().find(|m| m.role == "user") {
+                            q.stats.scene_turns.push(t.content.clone());
+                        }
+                        scene_writer(&req, end_at)
                     } else if script_turn {
                         let mut q = q.lock().unwrap();
                         q.stats.script_turns += 1;
@@ -577,27 +603,6 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                     } else {
                         storyteller_with(&req, video_every)
                     };
-                    if end_at > 0 {
-                        // Beats so far on this path: the replies in this conversation.
-                        let n = req
-                            .messages
-                            .iter()
-                            .filter(|m| m.role == "assistant" && !is_arc(&m.content))
-                            .count() as u64;
-                        // Only where the schema lets the story end.
-                        let may_end = req
-                            .schema
-                            .as_ref()
-                            .is_none_or(|s| s.to_string().contains("\"properties\":{\"end\""));
-                        if n + 1 >= end_at
-                            && !shot_turn
-                            && may_end
-                            && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&r.content)
-                        {
-                            v["next"] = serde_json::json!({"end": true});
-                            r.content = v.to_string();
-                        }
-                    }
                     let mut q = q.lock().unwrap();
                     if !r.tool_calls.is_empty() {
                         q.stats.tool_calls += 1;
@@ -734,6 +739,8 @@ async fn gpu(q: Arc<Mutex<Q>>, wake: Arc<Notify>, timing: Timing, garbage_every:
                 && failed_once.insert((1, text_key))
             {
                 Err(BackendError::Failed("mock: crashed mid-generation".into()))
+            } else if kind != JobKind::Text && q.refuse_media {
+                Err(BackendError::Refused("needs 1 to 3 input images".into()))
             } else if kind != JobKind::Text && q.fail_media > 0 {
                 q.fail_media -= 1;
                 Err(BackendError::Failed("mock: out of memory".into()))
@@ -1030,6 +1037,7 @@ impl Backend for MockThinfer {
                 downloaded: true,
                 pausable: pause,
                 max_refs: refs,
+                min_refs: 0,
                 ref_tag: tag.map(Into::into),
                 size_multiple: 16,
                 default_size: Some((640, 352)),
@@ -1158,9 +1166,221 @@ pub fn storyteller(req: &TextRequest) -> TextResponse {
     storyteller_with(req, 15)
 }
 
-/// A reply that wrote the bigger story, not a beat.
-fn is_arc(reply: &str) -> bool {
-    reply.starts_with("{\"arc\"")
+/// A reply that wrote a scene's script, not a beat.
+fn is_script(reply: &str) -> bool {
+    reply.contains("SCRIPT\n")
+}
+
+/// The turn that asks for a scene's script, when that's what is wanted: the last one, or
+/// the one before it was sent back to be put right.
+fn script_ask(req: &TextRequest) -> Option<&str> {
+    let turn = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user" && !m.content.starts_with("That reply can't be used"))?;
+    turn.content
+        .contains("\nSCRIPT\n")
+        .then_some(turn.content.as_str())
+}
+
+/// Is the whole story's outline what is wanted?
+fn outline_ask(req: &TextRequest) -> bool {
+    req.messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user" && !m.content.starts_with("That reply can't be used"))
+        .is_some_and(|m| m.content.contains("\nOUTLINE\n") && !m.content.contains("\nSCRIPT\n"))
+}
+
+/// A scene's script (or the way out of one choice), as the schema asks: choices whose ways
+/// run for different lengths, ones the scene ends on, earlier picks coming back. With
+/// `end_at`, the story ends at that beat (where it may).
+pub fn scene_writer(req: &TextRequest, end_at: u64) -> TextResponse {
+    let user = script_ask(req).expect("a script asked for");
+    let written = req
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant" && !is_script(&m.content))
+        .count() as u64;
+    let seed = hash(&(
+        req.messages.len(),
+        req.messages
+            .iter()
+            .map(|m| hash(&m.content))
+            .collect::<Vec<_>>(),
+    ));
+    let roll =
+        |salt: u64, n: u64| (seed.rotate_left(salt as u32 * 7) ^ salt.wrapping_mul(0x9e37)) % n;
+    let happens = |salt: u64| -> Value {
+        let act = ACTS[roll(salt, ACTS.len() as u64) as usize];
+        json!({"happens": format!("Moment {salt}: someone {act}.")})
+    };
+    let reply = |v: Value| TextResponse {
+        content: laid_out(&v),
+        prompt_tokens: 500,
+        generated_tokens: 300,
+        ..Default::default()
+    };
+    if !user.contains("\nASKED\n") {
+        let n = 1 + roll(1, 2);
+        return reply(json!({
+            "moments": (0..n).map(|i| happens(10 + i)).collect::<Vec<_>>(),
+            "stays": "they did it their own way",
+        }));
+    }
+    // The earlier picks listed ("- PICK 1:", its options quoted under it).
+    let mut picks: Vec<(String, Vec<String>)> = vec![];
+    for l in section(user, "# WHAT THE PLAYER PICKED BEFORE") {
+        if let Some(n) = l.strip_prefix("- PICK ") {
+            picks.push((n.trim_end_matches(':').to_string(), vec![]));
+        } else if let Some((_, labels)) = picks.last_mut()
+            && let Some(l) = l.strip_prefix("  \"")
+            && let Some((l, _)) = l.split_once("\": ")
+        {
+            labels.push(l.to_string());
+        }
+    }
+    let may_end = user.contains("STORY ENDS:");
+    // (Not while the author wants more of it.)
+    let ends = end_at > 0 && may_end && !user.contains("It can't end before that");
+    let mut moments: Vec<Value> = vec![];
+    let mut now = None;
+    if ends {
+        for i in 0..end_at.saturating_sub(written).max(1) {
+            moments.push(happens(100 + i));
+        }
+    } else {
+        if written > 0 && roll(2, 2) == 0 {
+            moments.push(happens(20));
+        }
+        // The oldest open pick comes back.
+        if let Some((on, labels)) = picks.first().filter(|_| roll(3, 2) == 0) {
+            now = Some(on.clone());
+            moments.push(json!({"pick_returns": {
+                "on": on,
+                "happens": "The past catches up.",
+                "so": labels.iter().enumerate().map(|(i, l)| json!({
+                    "label": l,
+                    "moments": [{"happens": format!("Remembered for \"{}\", {i}.", l.replace('"', ""))}],
+                })).collect::<Vec<_>>(),
+            }}));
+        }
+        let place = PLACES[roll(4, 5) as usize];
+        let last = roll(5, 2) == 0;
+        let way = |i: u64| -> Vec<Value> {
+            (0..1 + roll(6 + i, 3))
+                .map(|k| happens(30 + i * 4 + k))
+                .collect()
+        };
+        let mut ask = way(2);
+        // (Always: by chance, a whole story could have none.)
+        ask.push(
+            json!({"choice": {"happens": "A smaller thing to settle.", "options": [
+                {"label": "Say yes", "moments": [happens(50)], "stays": "they said yes"},
+                {"label": "Say no", "moments": [happens(51), happens(52)], "stays": "they said no"},
+            ]}}),
+        );
+        moments.push(json!({"choice": {"happens": "It's time to decide.", "options": [
+            {"label": format!("Go toward {place}"), "likely": 0.6, "moments": way(0), "stays": "they went", "then": "together"},
+            {"label": "Wait and watch", "likely": 0.3, "moments": way(1), "stays": "they waited",
+             "then": if last && roll(10, 3) == 0 { "own_scene" } else { "together" }},
+            {"label": "Ask about the light", "likely": 0.1, "moments": ask, "stays": "they asked", "then": "together"},
+        ]}}));
+        if !last {
+            moments.extend((0..1 + roll(11, 2)).map(|i| happens(60 + i)));
+        }
+    }
+    let mut v = json!({
+        "bigger_story": format!("Bigger story {written}: the oil was sold."),
+        "asked": [{"what": "a storm", "when": if ends { "done" } else { "later" }}],
+        "scene_moments": moments,
+    });
+    if !picks.is_empty() {
+        v["earlier_picks"] = picks
+            .iter()
+            .map(|(on, _)| {
+                let when = match (ends, now.as_ref() == Some(on)) {
+                    (true, _) => "done",
+                    (_, true) => "now",
+                    _ => "later",
+                };
+                json!({"on": on, "when": when})
+            })
+            .collect();
+    }
+    if may_end {
+        v["story_ends"] = json!(ends);
+    }
+    if user.contains("\nSCENE\n") {
+        let place = PLACES[roll(12, PLACES.len() as u64) as usize];
+        v["scene"] =
+            json!({"title": place, "where": place, "who": [], "point": "someone wants something"});
+    }
+    reply(v)
+}
+
+/// A mock script as the text a storyteller writes.
+fn laid_out(v: &Value) -> String {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    fn moments(list: &Value, out: &mut String) {
+        for m in list.as_array().into_iter().flatten() {
+            let (head, x, ways) = if let Some(c) = m.get("choice") {
+                ("CHOICE".to_string(), c, &c["options"])
+            } else if let Some(p) = m.get("pick_returns") {
+                (
+                    format!("PICK {}", p["on"].as_str().unwrap_or("")),
+                    p,
+                    &p["so"],
+                )
+            } else {
+                *out += &format!("* {}\n", m["happens"].as_str().unwrap_or(""));
+                continue;
+            };
+            *out += &format!("{head}: {}\n", x["happens"].as_str().unwrap_or(""));
+            for w in ways.as_array().into_iter().flatten() {
+                *out += &format!("> {}\n", w["label"].as_str().unwrap_or(""));
+                moments(&w["moments"], out);
+                if let Some(l) = w["stays"].as_str() {
+                    *out += &format!("Leaves: {l}\n");
+                }
+                if let Some(t) = w["then"].as_str() {
+                    *out += &format!("Then: {}\n", t.replace('_', " "));
+                }
+            }
+            *out += "END CHOICE\n";
+        }
+    }
+    let mut out = String::new();
+    if v.get("bigger_story").is_some() {
+        out += &format!("BIGGER STORY\n{}\n\nASKED\n", s(&v["bigger_story"]));
+        for a in v["asked"].as_array().into_iter().flatten() {
+            out += &format!("- {}: {}\n", s(&a["what"]), s(&a["when"]));
+        }
+        if let Some(p) = v.get("scene") {
+            out += &format!(
+                "\nSCENE\nTitle: {}\nWhere: {}\nWho:\nPoint: {}\n",
+                s(&p["title"]),
+                s(&p["where"]),
+                s(&p["point"])
+            );
+        }
+    }
+    out += "\nSCRIPT\n";
+    moments(v.get("scene_moments").unwrap_or(&v["moments"]), &mut out);
+    if let Some(l) = v["stays"].as_str() {
+        out += &format!("Leaves: {l}\n");
+    }
+    if v.get("earlier_picks").is_some() {
+        out += "\nEARLIER PICKS\n";
+        for p in v["earlier_picks"].as_array().into_iter().flatten() {
+            out += &format!("- PICK {}: {}\n", s(&p["on"]), s(&p["when"]));
+        }
+    }
+    if let Some(e) = v.get("story_ends") {
+        out += &format!("\nSTORY ENDS: {}\n", if e == true { "yes" } else { "no" });
+    }
+    out
 }
 
 /// As [`storyteller`], with one new picture in `video_every` a video.
@@ -1181,7 +1401,7 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
     let replies = req
         .messages
         .iter()
-        .filter(|m| m.role == "assistant" && !is_arc(&m.content))
+        .filter(|m| m.role == "assistant" && !is_script(&m.content))
         .count() as u64;
     let used_tool = req.messages.iter().any(|m| m.role == "tool");
     // The whole conversation: a short turn in a session repeats across branches.
@@ -1273,18 +1493,8 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
             .as_ref()
             .is_none_or(|s| s.to_string().contains(what))
     };
-    let allow_choices = allows("\"choices\"");
     let allow_new = allows("\"image\"");
     let allow_keep = allows("\"const\":\"keep\"");
-    // Choices (or the end) are all that's left: too long without a decision.
-    let must_choose = allow_choices && !allows("\"properties\":{\"continue\"");
-    let can_end_scene = allows("\"end_scene\"");
-    let opens_scene = req.schema.as_ref().is_some_and(|s| {
-        s["required"]
-            .as_array()
-            .is_some_and(|r| r.iter().any(|k| k == "scene"))
-    });
-
     // Sometimes look things up first, like a real model might.
     if !used_tool && !req.tools.is_empty() && !names.is_empty() && roll(1, 6) == 0 {
         let q = &names[roll(2, names.len() as u64) as usize];
@@ -1379,69 +1589,11 @@ pub fn storyteller_with(req: &TextRequest, video_every: u64) -> TextResponse {
         json!("keep")
     };
 
-    // An earlier choice whose pick may decide what comes, when one is offered.
-    let look_back = req.schema.as_ref().and_then(|s| {
-        let d = s["properties"]["next"]["anyOf"]
-            .as_array()?
-            .iter()
-            .rev()
-            .find_map(|o| o["properties"].get("depends"))?;
-        let on = d["properties"]["on"]["const"].as_str()?.to_string();
-        let picks: Vec<Value> = d["properties"]["so"]["prefixItems"]
-            .as_array()?
-            .iter()
-            .map(
-                |p| json!({"label": p["properties"]["label"]["const"], "now": "someone remembers"}),
-            )
-            .collect();
-        Some((on, picks))
-    });
-    // Like a model: end the scene now and then, once it may.
-    let next = if allows("\"back\"") && !must_choose && roll(21, 2) == 0 {
-        json!({"back": true})
-    } else if let Some((on, picks)) = look_back.filter(|_| !must_choose && roll(22, 2) == 0) {
-        json!({"depends": {"on": on, "so": picks, "then_anyway": format!("The tide turns at {place}.")}})
-    } else if can_end_scene && !must_choose && roll(12, 4) == 0 {
-        // Like a model that judges the ways through a scene alike: on to the first next
-        // scene another way went on to, when it's offered.
-        let goes_on = req.schema.as_ref().and_then(|s| {
-            let s = s.to_string();
-            let at = s.find("\"goes_on\":{\"enum\":[\"")? + "\"goes_on\":{\"enum\":[\"".len();
-            Some(s[at..].split('"').next()?.to_string())
-        });
-        match goes_on {
-            Some(to) => {
-                json!({"end_scene": {"summary": format!("Things happened at {place}."), "goes_on": to}})
-            }
-            None => json!({"end_scene": {"summary": format!("Things happened at {place}.")}}),
-        }
-    } else if allow_choices && (opening || must_choose || roll(13, 3) == 0) {
-        json!({"choices": {"then_anyway": format!("A bell rings at {place}."), "options": [
-            {"label": format!("Go toward {}", PLACES[roll(14, 5) as usize]), "likely": 0.6, "way": "the way is dark"},
-            {"label": "Wait and watch", "likely": 0.3, "way": "someone comes by"},
-            {"label": "Ask about the light", "likely": 0.1, "way": "it goes out"},
-        ]}})
-    } else if allows("\"stay\"") {
-        json!({"stay": "more to see"})
-    } else {
-        json!({"continue": true})
-    };
-
     let mut beat = json!({
         "lines": lines,
         "media": media,
         "state": {},
-        "next": next,
     });
-    if opens_scene {
-        beat["scene"] = json!({
-            "title": place,
-            "where": place,
-            "who": names.iter().take(2).collect::<Vec<_>>(),
-            "point": format!("someone {act}"),
-            "ends": "when it's done",
-        });
-    }
     if roll(17, 4) == 0 {
         let who = names.first().cloned().unwrap_or_else(|| "story".into());
         beat["state"] = json!({ who: {"last seen": place} });
@@ -1485,6 +1637,121 @@ pub fn dj_writer(n: usize) -> TextResponse {
         content,
         ..Default::default()
     }
+}
+
+/// A chat's turn (`yarner_engine::chat`), going by what's asked at its end. Everyone named
+/// there says something when the reader writes "everyone"; a picture or video comes when
+/// asked for; the live picture changes when the reader says "go to". `None`: not a chat's.
+pub fn chat_writer(req: &TextRequest) -> Option<TextResponse> {
+    let ask = &req.messages.last()?.content;
+    let reply = |content: String| {
+        Some(TextResponse {
+            content,
+            ..Default::default()
+        })
+    };
+    if ask.ends_with(yarner_engine::chat::REMEMBER) {
+        return reply("They met, and talked at length. Nobody knows about the lamp.".into());
+    }
+    if ask.contains("Give only a video of this moment") {
+        return reply("[Video now] Everyone turns to the window as the rain starts.".into());
+    }
+    if ask.contains("Give only the live picture") {
+        // (Somewhere new, when that's what the reader last wrote.)
+        let moved = (req.messages.iter())
+            .filter(|m| m.role == "user")
+            .flat_map(|m| m.content.lines())
+            .rfind(|l| l.starts_with("[Sam]"))
+            .is_some_and(|l| l.to_lowercase().contains("go to"));
+        return reply(
+            if moved {
+                "[Picture now] Everyone in the new place, looking around.\n[Look: laughing] laughing\n[Look: serious] a serious face"
+            } else {
+                "[Picture now] Everyone as they are now, by the window."
+            }
+            .into(),
+        );
+    }
+    // What somebody said they'd send.
+    if let Some((_, x)) = ask.rsplit_once(", and nothing else: [") {
+        let head = x.split(']').next().unwrap_or_default();
+        let mut o = String::new();
+        if ask.contains("Not said yet, so right before") {
+            for x in ["Mira", "Tom"] {
+                o += &format!("[Wears: {x}] a salt-stained coat, {x}'s own.\n");
+            }
+        }
+        return reply(format!("{o}[{head}] Me on the pier, my yellow coat."));
+    }
+    let (_, tail) = ask.rsplit_once("Next: what comes from ")?;
+    let names: Vec<&str> = tail
+        .split_once(", each message")?
+        .0
+        .split(", ")
+        .flat_map(|n| n.split(" or "))
+        .collect();
+    let said = ask
+        .lines()
+        .rfind(|l| l.starts_with('['))
+        .and_then(|l| l.split_once("] "))
+        .map_or("", |x| x.1);
+    let low = said.to_lowercase();
+    let n = req
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .count()
+        + 1;
+    let mut o = String::new();
+    if ask.contains("Not said yet, so right before") {
+        for x in &names {
+            o += &format!("[Wears: {x}] a salt-stained coat, {x}'s own.\n");
+        }
+    }
+    if low.contains("change your coat") {
+        o += &format!("[Wears: {}] a red raincoat.\n", names[0]);
+    }
+    o += &format!("[{}] *looks up* Turn {n}, you said: {said}\n", names[0]);
+    if low.contains("everyone") {
+        for x in &names[1..] {
+            o += &format!("[{x}] And {x} is here too.\n");
+        }
+    }
+    if low.contains("surprise me") {
+        // (Nobody asked in so many words.)
+        o += &format!("[{}: video] {} spins around.\n", names[0], names[0]);
+        if ask.contains("may send a") {
+            o += &format!("[{} sends: video]\n", names[0]);
+        }
+    } else if ask.contains("asks for a video here") {
+        o += &format!("[{} sends: video]\n", names[0]);
+    } else if ask.contains("asks for a picture here") {
+        o += &format!("[{} sends: picture]\n", names[0]);
+    } else if low.contains("send a video") {
+        o += &format!("[{} sends: video]\n", names[0]);
+    } else if low.contains("send a") {
+        o += &format!("[{} sends: picture]\n", names[0]);
+    }
+    if low.contains("go to") {
+        o += &format!(
+            "[Picture now, new place] {} in the new place, looking around.\n",
+            names[0]
+        );
+        o += "[Look: laughing] laughing\n[Look: serious] a serious face\n";
+    } else if ask.contains("then [Picture now], the first one") {
+        o += &format!(
+            "[Picture now] {} at the window, evening light.\n[Look: laughing] laughing\n",
+            names[0]
+        );
+    } else if let Some((_, l)) = ask.split_once("Ready to put up at once with [Show: ...]: ") {
+        let first = l.split([',', '.']).next().unwrap_or_default();
+        o += &format!("[Show: {first}]\n");
+    }
+    o += "[Reply] *smiles* Tell me more.\n[Reply] Really?\n[Reply] Let's go to the pier.";
+    if ask.contains("starting with [Title]") {
+        o += "\n[Title] Talk by the lamp";
+    }
+    reply(o)
 }
 
 /// The mock's script for any movie.

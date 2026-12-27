@@ -439,3 +439,97 @@ async fn a_story_or_a_movie_is_picked_when_made_for_good() {
             .map(|(a, b)| (a.to_string(), b.to_string()))
     );
 }
+
+/// A chat over HTTP: made, written in, a picture asked for, undone, searched, deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/stories",
+        Some(json!({"title": "Hall", "passphrase": "correct horse", "kind": "chat"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["kind"], "chat");
+    let base = format!("/api/s/{}", v["handle"].as_str().unwrap());
+    let chats = format!("{base}/chats");
+    // Nobody to chat with yet.
+    let (s, _) = call(&app, "POST", &chats, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/object"),
+        Some(json!({"name": "Ada", "description": "Next door.", "refs": [], "anchor": null})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&app, "POST", &chats, Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let chat = format!("{chats}/{}", v["id"].as_str().unwrap());
+    let settled = async || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let (s, v) = call(&app, "GET", &chat, None).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let coming = v.to_string().contains("\"coming\":\"");
+            if v["owed"].is_null() && v["making"] == json!([]) && !coming {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "{v}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let v = settled().await;
+    assert_eq!(v["current"]["status"], "ready", "{v}");
+    let (s, _) = call(
+        &app,
+        "POST",
+        &format!("{chat}/send"),
+        Some(json!({"text": "show me the hall", "want": "image"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v = settled().await;
+    assert_eq!(v["total"], 3);
+    let says = v["turns"][2]["says"].as_array().unwrap();
+    let id = says.iter().find_map(|s| s["media"]["id"].as_str()).unwrap();
+    let (s, _, bytes) = raw(&app, "GET", &format!("{base}/media/{id}"), None, &[]).await;
+    assert!(s == StatusCode::OK && bytes.starts_with(&[0x89, b'P']));
+    let (_, album) = call(&app, "GET", &format!("{chat}/album"), None).await;
+    assert!(
+        album
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "picture")
+    );
+    let (_, found) = call(
+        &app,
+        "POST",
+        &format!("{chat}/search"),
+        Some(json!({"words": "HALL"})),
+    )
+    .await;
+    assert_eq!(found.as_array().unwrap().len(), 2);
+    for what in [
+        json!({"what": "live", "on": false}),
+        json!({"what": "rename", "name": "Late"}),
+        json!({"what": "stop"}),
+        json!({"what": "background"}),
+    ] {
+        let (s, v) = call(&app, "POST", &format!("{chat}/do"), Some(what)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (_, u) = call(&app, "POST", &format!("{chat}/undo"), Some(json!({}))).await;
+    assert_eq!(u["sent"]["text"], "show me the hall");
+    let v = settled().await;
+    assert_eq!((&v["total"], &v["name"]), (&json!(1), &json!("Late")));
+    let (s, _) = call(&app, "DELETE", &chat, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, "GET", &chat, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

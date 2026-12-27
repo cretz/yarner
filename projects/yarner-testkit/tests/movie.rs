@@ -881,6 +881,14 @@ async fn chaos_watch(seed: u64, steps: usize) {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while let Ok(yarner_engine::Advance::Waiting) = e.advance(&play, None) {
+            // What failed for good waits on the author.
+            if e.problems().iter().any(|p| p.stopped) {
+                if step % 2 == 0 {
+                    e.retry_failed().unwrap();
+                } else {
+                    e.go_without_failed().unwrap();
+                }
+            }
             if paused {
                 paused = false;
                 e.set_paused(false);
@@ -998,6 +1006,7 @@ async fn a_clip_after_a_failed_one_is_retaken_once_that_one_is_made() {
                 .is_some_and(|r| video_of(g, r).status == MediaStatus::Failed)
         }) {
             mock.fail_media(0);
+            e.go_without_failed().unwrap();
         }
         let _ = e.advance(&p, None);
         tokio::time::sleep(Duration::from_millis(20)).await;

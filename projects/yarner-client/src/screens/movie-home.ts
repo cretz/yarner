@@ -1,22 +1,12 @@
-// Movie home: watch it (from where you were, or from the start), watch & edit, set it up,
-// have it made in the background, download it, export, lock. A movie's own screen: it
-// shares nothing a viewer sees with a story's home.
+// Movie home: how much of it is made, watching it, and what's done to it as a whole.
 
 import type { FilmView, StoryInfo } from "../api.ts";
 import { movieKeep } from "../keep.ts";
 import type { Nav } from "../main.ts";
+import { entries, homeName, pageBar } from "../menu.ts";
 import type { Source } from "../source.ts";
-import { action, h, onCleanup, signal, toast, untrack } from "../ui.ts";
-import { openExport } from "./export.ts";
-import {
-  AUTHOR,
-  authorPlay,
-  finishedToggle,
-  freshPlay,
-  openDelete,
-  openNewFromSetup,
-  PLAYER,
-} from "./home.ts";
+import { h, onCleanup, signal, toast, untrack } from "../ui.ts";
+import { AUTHOR } from "./home.ts";
 
 function mmss(secs: number): string {
   const s = Math.max(0, Math.round(secs));
@@ -27,11 +17,15 @@ function mmss(secs: number): string {
 function madeLine(f: FilmView | null): string {
   if (!f || !f.clips.length) return "Not started yet.";
   const clips = `${f.clips.length} clip${f.clips.length > 1 ? "s" : ""}`;
-  if (f.ended && f.made_secs >= f.planned_secs - 0.5)
-    return `Done: ${mmss(f.made_secs)}, ${clips}.`;
-  return f.planned_secs > 0
-    ? `${mmss(f.made_secs)} of ${mmss(f.planned_secs)} made so far (${clips}).`
-    : `${mmss(f.made_secs)} made so far (${clips}).`;
+  const made =
+    f.ended && f.made_secs >= f.planned_secs - 0.5
+      ? `Done: ${mmss(f.made_secs)}, ${clips}.`
+      : f.planned_secs > 0
+        ? `${mmss(f.made_secs)} of ${mmss(f.planned_secs)} made so far (${clips}).`
+        : `${mmss(f.made_secs)} made so far (${clips}).`;
+  return f.short_of
+    ? `${made} That's shorter than the ${mmss(f.short_of)} you asked for: its story didn't fill more. Ask for more to happen in Setup, or start over.`
+    : made;
 }
 
 export function movieHomeScreen(src: Source, nav: Nav): Node {
@@ -46,119 +40,28 @@ export function movieHomeScreen(src: Source, nav: Nav): Node {
   };
   reload().catch((e: Error) => toast(e.message, "error"));
   // Being connected counts as attending the movie (it stays unlocked).
-  onCleanup(src.subscribe(null, (m) => m.type === "error" && toast(m.message, "error")));
+  onCleanup(src.subscribe(null, () => {}));
 
-  const watchFromStart = async () => {
-    nav.go({ to: "play", play: await freshPlay(src) });
-  };
-
-  return h("div", { class: "home" }, h("div", { class: "home-shade" }), () => {
-    const i = info();
-    if (!i) return h("div", { class: "home-card" }, h("p", { class: "muted" }, "Opening..."));
-    return untrack(() => movieCard(src, nav, i, film, watchFromStart));
-  });
+  return h(
+    "div",
+    { class: "place" },
+    pageBar(src, nav, "movie", homeName("movie")),
+    h("div", { class: "home" }, h("div", { class: "home-shade" }), () => {
+      const i = info();
+      if (!i) return h("div", { class: "home-card" }, h("p", { class: "muted" }, "Opening..."));
+      return untrack(() => movieCard(src, nav, i, film));
+    }),
+  );
 }
 
-function movieCard(
-  src: Source,
-  nav: Nav,
-  i: StoryInfo,
-  film: () => FilmView | null,
-  watchFromStart: () => Promise<void>,
-): Node {
-  const watching = i.plays.find((x) => x.name === PLAYER && x.path.length > 0);
+function movieCard(src: Source, nav: Nav, i: StoryInfo, film: () => FilmView | null): Node {
   return h(
     "div",
     { class: "home-card" },
     h("p", { class: "eyebrow" }, "yarner · movie"),
     h("h1", { class: "story-title" }, i.title || "Untitled"),
     h("p", { class: "muted", name: "made" }, () => madeLine(film())),
-    h(
-      "div",
-      { class: "menu" },
-      watching
-        ? h(
-            "button",
-            {
-              class: "menu-item primary",
-              title: "Carry on watching where you left off",
-              onClick: () => nav.go({ to: "play", play: watching.id }),
-            },
-            "Continue watching",
-          )
-        : null,
-      action(watching ? "Watch from the start" : "Watch the movie", watchFromStart, {
-        class: watching ? "menu-item" : "menu-item primary",
-        title: "Watch from the first clip",
-      }),
-      src.edit
-        ? action(
-            "Watch & edit",
-            async () => nav.go({ to: "play", play: await authorPlay(src), edit: true }),
-            {
-              class: "menu-item",
-              title: "Watch with the editing tools: make clips again, change the setup",
-            },
-          )
-        : null,
-      src.edit
-        ? h("button", { class: "menu-item", onClick: () => nav.go({ to: "setup" }) }, "Setup")
-        : null,
-      src.filmUrl
-        ? h(
-            "a",
-            {
-              class: "menu-item",
-              name: "download",
-              href: src.filmUrl(i.plays.find((p) => p.name === AUTHOR)?.id ?? null),
-              download: `${i.title || "movie"}.mp4`,
-              title: "The clips made so far, joined into one video file",
-            },
-            "Download",
-          )
-        : null,
-      src.edit
-        ? h(
-            "button",
-            { class: "menu-item", onClick: () => openExport(src, i.title, "movie") },
-            "Export",
-          )
-        : null,
-      src.edit
-        ? h(
-            "button",
-            {
-              class: "menu-item",
-              title: "Start over in a new movie with this one's setup (this one stays)",
-              onClick: () => openNewFromSetup(src, nav, i.title, "movie"),
-            },
-            "New movie from this setup",
-          )
-        : null,
-      src.kind === "server"
-        ? h(
-            "button",
-            {
-              class: "menu-item",
-              title: "Back to your list (this one stays open)",
-              onClick: () => nav.go({ to: "title" }),
-            },
-            "All stories and movies",
-          )
-        : null,
-      src.edit ? finishedToggle(src.edit, i, "movie") : null,
-      h("button", { class: "menu-item", onClick: () => void nav.lock() }, "Lock"),
-      src.edit
-        ? h(
-            "button",
-            {
-              class: "menu-item danger",
-              onClick: () => openDelete(src, nav, i.title, "movie"),
-            },
-            "Delete movie",
-          )
-        : null,
-    ),
+    h("div", { class: "menu" }, entries(src, nav, i, "movie")),
     src.edit ? movieKeep(src.edit, () => src.info()) : null,
   );
 }

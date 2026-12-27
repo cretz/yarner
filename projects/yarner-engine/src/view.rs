@@ -248,6 +248,9 @@ pub struct PlayView {
     /// The scene the reader is in, as planned: (what, text) rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scene: Vec<(String, String)>,
+    /// The story still to come as outlined, for the author (it gives the story away).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<String>,
     /// Recent dialog on this path, oldest first (history screen).
     pub history: Vec<HistoryEntry>,
     /// While waiting for the next beat: its lines written so far.
@@ -263,6 +266,26 @@ pub struct PlayView {
     /// The story is marked finished: what isn't written stays unwritten.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub finished: bool,
+}
+
+/// Something that failed, kept in view until it's dealt with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Problem {
+    /// What it was: "picture", "video", "voice", "sound", "song" or "writing".
+    pub what: String,
+    /// The picture, video or audio (none: the writing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaId>,
+    /// The screen it's for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat: Option<BeatId>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caption: String,
+    /// Why, as the generator said it.
+    pub why: String,
+    /// Given up on: nothing more is made until the author says what to do. Else it's
+    /// tried again by itself.
+    pub stopped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -461,6 +484,10 @@ pub fn play_view(
             })
             .collect(),
         scene: scene_rows(g, &p.path),
+        outline: (!crate::movie::is_movie(g))
+            .then(|| crate::script::outline_at(g, &p.path))
+            .flatten()
+            .map(str::to_string),
         history,
         draft: None,
         deleted: None,
@@ -545,6 +572,12 @@ pub fn map_view(g: &Graph, plays: &Plays, path: &[Hop], busy: &MapBusy) -> MapVi
             if let Some(i) = idx.get(b.id.as_str()) {
                 screen = path[..=*i].to_vec();
             }
+            // (Not before it's made: there's nothing to fetch yet.)
+            let made = |m: &String| {
+                g.media
+                    .get(m)
+                    .is_some_and(|m| m.status == crate::model::MediaStatus::Ready)
+            };
             let thumb = match &b.show {
                 Show::Reuse { media } | Show::New { media } => Some(media.clone()),
                 // Off the current path too: the picture still up from the beats it came
@@ -564,7 +597,8 @@ pub fn map_view(g: &Graph, plays: &Plays, path: &[Hop], busy: &MapBusy) -> MapVi
                     }
                     None
                 }),
-            };
+            }
+            .filter(made);
             // Plays a video itself (a beat held on one's last frame isn't one).
             let video = match &b.show {
                 Show::Reuse { media } | Show::New { media } => g

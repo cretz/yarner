@@ -187,6 +187,8 @@ export interface PlayView {
   state: [string, string][];
   /** The scene the reader is in, as planned: (what, text) rows. */
   scene?: [string, string][];
+  /** The story still to come as outlined, for the author (it gives the story away). */
+  outline?: string;
   history: HistoryEntry[];
   /** While waiting for the next beat: its lines written so far. */
   draft?: Line[] | null;
@@ -316,7 +318,7 @@ export interface ObjectView {
 }
 
 /** What a project is, picked when it's made and never changed. */
-export type Kind = "story" | "movie" | "radio";
+export type Kind = "story" | "movie" | "radio" | "chat";
 
 /** Settings both kinds have (models, size). */
 export interface CommonSettings {
@@ -396,8 +398,138 @@ export interface RadioSettings {
   songs_ahead?: number;
 }
 
+/** A chat scenario's own settings. */
+export interface ChatSettings {
+  chat_style?: "texting" | "in_person";
+  /** A live picture of them above the messages. */
+  photo_chat?: boolean;
+  chat_voices?: boolean;
+  /** They know the time, and how long the reader was away. */
+  real_time?: boolean;
+  they_start?: boolean;
+  chat_video_secs?: number;
+  /** How often they send pictures, and videos, without being asked. */
+  chat_pictures?: HowOften;
+  chat_videos?: HowOften;
+}
+
+export type HowOften = "asked" | "rarely" | "sometimes" | "often";
+
 /** Settings as saved (flat): only the project's own kind's are shown or used. */
-export type Settings = CommonSettings & StorySettings & MovieSettings & RadioSettings;
+export type Settings = CommonSettings &
+  StorySettings &
+  MovieSettings &
+  RadioSettings &
+  ChatSettings;
+
+export type ChatWant = "image" | "video";
+
+/** What the reader said and did. */
+export interface ChatSent {
+  text?: string;
+  action?: string;
+}
+
+/** One message of a reply. */
+export interface ChatSay {
+  /** Who from (null: something happening around them). */
+  who: string | null;
+  text: string;
+  /** A picture or video being thought up. */
+  coming?: ChatWant;
+  media?: MediaView;
+  gone?: boolean;
+  error?: string;
+  voice?: MediaView;
+}
+
+export interface ChatTurn {
+  id: string;
+  at: number;
+  sent?: ChatSent;
+  event?: string;
+  says: ChatSay[];
+  cut?: boolean;
+  /** It and the turns beside it (other answers, other words), when there are any. */
+  beside?: string[];
+}
+
+export interface ChatPerson {
+  id: string;
+  name: string;
+  face?: string;
+  here: boolean;
+}
+
+/** Something being made for a chat, and how far it is (0..1). */
+export interface ChatMaking {
+  media: string;
+  running: boolean;
+  /** Its model is still loading. */
+  loading?: boolean;
+  progress?: number | null;
+}
+
+export interface ChatView {
+  id: string;
+  name: string;
+  style: "texting" | "in_person";
+  voices: boolean;
+  you: string;
+  people: ChatPerson[];
+  /** Those of the scenario who aren't in this chat. */
+  others: ChatPerson[];
+  turns: ChatTurn[];
+  total: number;
+  /** What's being written. */
+  owed: "reply" | "look" | null;
+  remembering: boolean;
+  /** What's on its way is being put in words now. */
+  describing?: boolean;
+  /** As much of the reply as has come. */
+  draft: ChatSay[];
+  suggest: ChatSent[];
+  live_on: boolean;
+  /** The one picture or video on show: the last one made. */
+  current: MediaView | null;
+  /** The next live picture, being made (or failed). */
+  next: MediaView | null;
+  /** What the reader is waiting on (not in the background). */
+  front: string[];
+  making: ChatMaking[];
+  notes: { id: string; who: string; text: string }[];
+  can_undo: boolean;
+  can_redo: boolean;
+}
+
+export interface ChatEntry {
+  id: string;
+  name: string;
+  at: number;
+  last: string;
+  turns: number;
+}
+
+export interface AlbumEntry {
+  media: MediaView;
+  kind: "live" | "picture" | "video";
+  at: number;
+  turn: string;
+  who: string | null;
+  /** Its place is in the chat as it stands. */
+  on: boolean;
+}
+
+/** Everything done in a chat besides sending and undoing. */
+export type ChatDo =
+  | { what: "stop" | "go_on" | "retry" | "redo" | "background" | "update" }
+  | { what: "look"; video?: boolean }
+  | { what: "go_to"; turn: string }
+  | { what: "live"; on: boolean }
+  | { what: "note"; who: string; text: string }
+  | { what: "unnote"; note: string }
+  | { what: "person"; who: string; comes: boolean }
+  | { what: "rename"; name: string };
 
 export type Reaction = "liked" | "disliked" | "no_opinion";
 
@@ -457,6 +589,8 @@ export interface ModelCaps {
   downloaded: boolean;
   pausable: boolean;
   max_refs: number;
+  /** Reference pictures it can't do without. */
+  min_refs?: number;
   ref_tag: string | null;
   size_multiple: number;
   default_size: [number, number] | null;
@@ -516,6 +650,8 @@ export interface FilmClip {
 export interface FilmView {
   clips: FilmClip[];
   planned_secs: number;
+  /** The least the author wants it to run, when it's planned shorter. */
+  short_of?: number;
   /** Seconds from the start that play straight through. */
   made_secs: number;
   ended: boolean;
@@ -583,12 +719,25 @@ export interface QueueEntry {
   lined?: boolean;
 }
 
+/** Something that failed, and stays up until it's dealt with. */
+export interface Problem {
+  what: "picture" | "video" | "voice" | "sound" | "song" | "writing";
+  media?: string;
+  beat?: string;
+  caption?: string;
+  why: string;
+  /** Given up on (nothing more is made till you say); else it's tried again by itself. */
+  stopped: boolean;
+}
+
 /** Messages on the story websocket. */
 export type ServerMsg =
   | { type: "beat"; beat: string }
   | { type: "media"; media: string }
   | { type: "play"; play: string }
   | { type: "setup" }
+  | { type: "chat"; chat: string }
+  | { type: "chat_draft"; chat: string; says: ChatSay[] }
   | { type: "draft"; from: string; exit: number }
   | { type: "error"; message: string }
   | { type: "resync" }
@@ -751,6 +900,41 @@ export class StoryApi implements Source, Editor {
   react = (song: string, reaction: Reaction) =>
     this.call<object>("POST", "/radio/react", { song, reaction }).then(() => {});
   deleteSongs = (ids: string[]) => this.call<{ deleted: number }>("POST", "/radio/delete", { ids });
+
+  // Chats.
+  private c(chat: string) {
+    return `/chats/${encodeURIComponent(chat)}`;
+  }
+  chats = () => this.call<ChatEntry[]>("GET", "/chats");
+  newChat = (name: string) => this.call<{ id: string }>("POST", "/chats", { name });
+  chat = (c: string, turns: number) =>
+    this.call<ChatView>("GET", `${this.c(c)}${q({ turns: String(turns) })}`);
+  chatMaking = (c: string) => this.call<ChatMaking[]>("GET", `${this.c(c)}/making`);
+  /** `want`: a picture or video comes with the answer. `instead`: in place of a message
+   *  sent before (kept beside it). */
+  chatSend = (
+    c: string,
+    x: ChatSent & { when: string; want: ChatWant | null; instead: string | null },
+  ) => this.call<object>("POST", `${this.c(c)}/send`, x).then(() => {});
+  /** Someone is typing in this chat, until what's returned is called (or the page goes). */
+  chatTyping = (c: string) =>
+    connect(
+      `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${this.base}${this.c(c)}/typing`,
+      () => {},
+    );
+  chatDo = (c: string, x: ChatDo) => this.call<object>("POST", `${this.c(c)}/do`, x).then(() => {});
+  chatUndo = (c: string) => this.call<{ sent: ChatSent | null }>("POST", `${this.c(c)}/undo`, {});
+  deleteChat = (c: string) => this.call<object>("DELETE", this.c(c)).then(() => {});
+  chatAlbum = (c: string) => this.call<AlbumEntry[]>("GET", `${this.c(c)}/album`);
+  chatDeleteMedia = (c: string, ids: string[]) =>
+    this.call<object>("POST", `${this.c(c)}/album/delete`, { ids }).then(() => {});
+  chatSearch = (c: string, words: string) =>
+    this.call<{ turn: string; who: string; text: string; at: number }[]>(
+      "POST",
+      `${this.c(c)}/search`,
+      { words },
+    );
+
   setTitle = (title: string) => this.call<object>("POST", "/title", { title }).then(() => {});
   changePassphrase = (passphrase: string) =>
     this.call<object>("POST", "/passphrase", { passphrase }).then(() => {});
@@ -848,6 +1032,9 @@ export class StoryApi implements Source, Editor {
   setPrefs = (prefs: unknown) => this.call<object>("POST", "/prefs", prefs).then(() => {});
   queue = () =>
     this.call<{ jobs: QueueEntry[]; idle: boolean; writing?: Writing | null }>("GET", "/queue");
+  problems = () => this.call<{ problems: Problem[] }>("GET", "/problems").then((r) => r.problems);
+  retryFailed = () => this.call<object>("POST", "/problems/retry", {}).then(() => {});
+  goWithoutFailed = () => this.call<object>("POST", "/problems/without", {}).then(() => {});
 
   // Edit mode.
   jump = (p: string, beat: string, via?: Hop[]) =>

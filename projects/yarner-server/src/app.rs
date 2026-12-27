@@ -149,7 +149,7 @@ async fn generator_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    const NEEDS: &[&str] = &["/rerun", "/fork", "/media/generate"];
+    const NEEDS: &[&str] = &["/rerun", "/fork", "/media/generate", "/chats", "/send"];
     let path = req.uri().path();
     if !s.generator
         && req.method() == axum::http::Method::POST
@@ -213,12 +213,25 @@ pub fn router(state: Shared) -> Router {
         .route("/radio/request", post(radio_request))
         .route("/radio/react", post(radio_react))
         .route("/radio/delete", post(radio_delete))
+        .route("/chats", get(chats).post(new_chat))
+        .route("/chats/{c}", get(chat_view).delete(chat_delete))
+        .route("/chats/{c}/making", get(chat_making))
+        .route("/chats/{c}/send", post(chat_send))
+        .route("/chats/{c}/do", post(chat_do))
+        .route("/chats/{c}/undo", post(chat_undo))
+        .route("/chats/{c}/typing", get(chat_typing))
+        .route("/chats/{c}/album", get(chat_album))
+        .route("/chats/{c}/album/delete", post(chat_delete_media))
+        .route("/chats/{c}/search", post(chat_search))
         .route("/saves", get(saves))
         .route("/saves/{id}/load", post(load))
         .route("/saves/{id}", delete(delete_save))
         .route("/map", get(map))
         .route("/prefs", get(get_prefs).post(set_prefs))
         .route("/queue", get(queue))
+        .route("/problems", get(problems))
+        .route("/problems/retry", post(retry_failed))
+        .route("/problems/without", post(go_without_failed))
         .route("/export", post(export))
         .route("/film", get(film_view))
         .route("/film.mp4", get(film_mp4))
@@ -614,7 +627,7 @@ async fn story_info(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Va
         "prefs": e.prefs(),
         "keep_secs": keep,
         "keep_until_done": until_done && keep.is_some(),
-        "started": e.with_graph(|g| g.root.is_some()),
+        "started": e.with_graph(|g| g.root.is_some() || !g.chats.starts.is_empty()),
         "kind": e.kind(),
         "finished": e.finished(),
     })))
@@ -1290,6 +1303,193 @@ async fn set_prefs(
     Ok(Json(json!({})))
 }
 
+async fn problems(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Value>> {
+    Ok(Json(json!({ "problems": engine(&s, &h)?.problems() })))
+}
+
+async fn retry_failed(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Value>> {
+    engine(&s, &h)?.retry_failed()?;
+    Ok(Json(json!({})))
+}
+
+async fn go_without_failed(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Value>> {
+    engine(&s, &h)?.go_without_failed()?;
+    Ok(Json(json!({})))
+}
+
+// Chats.
+
+async fn chats(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Value>> {
+    Ok(Json(json!(engine(&s, &h)?.chats())))
+}
+
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default)]
+    name: String,
+}
+
+async fn new_chat(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    Json(b): Json<Named>,
+) -> R<Json<Value>> {
+    Ok(Json(json!({ "id": engine(&s, &h)?.new_chat(&b.name)? })))
+}
+
+#[derive(Deserialize)]
+struct Turns {
+    /// How many of the latest turns.
+    #[serde(default = "sixty")]
+    turns: usize,
+}
+
+fn sixty() -> usize {
+    60
+}
+
+async fn chat_view(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+    Query(q): Query<Turns>,
+) -> R<Json<Value>> {
+    Ok(Json(json!(engine(&s, &h)?.chat_view(&c, q.turns)?)))
+}
+
+async fn chat_making(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    Ok(Json(json!(engine(&s, &h)?.chat_making(&c)?)))
+}
+
+async fn chat_send(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+    Json(b): Json<yarner_engine::Sending>,
+) -> R<Json<Value>> {
+    engine(&s, &h)?.chat_send(&c, b)?;
+    Ok(Json(json!({})))
+}
+
+/// Everything else the reader does in a chat.
+#[derive(Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+enum ChatDo {
+    Stop,
+    GoOn,
+    Retry,
+    Redo,
+    GoTo {
+        turn: String,
+    },
+    Live {
+        on: bool,
+    },
+    Look {
+        #[serde(default)]
+        video: bool,
+    },
+    Background,
+    Note {
+        who: String,
+        text: String,
+    },
+    Unnote {
+        note: String,
+    },
+    Person {
+        who: String,
+        comes: bool,
+    },
+    Rename {
+        name: String,
+    },
+    Update,
+}
+
+async fn chat_do(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+    Json(b): Json<ChatDo>,
+) -> R<Json<Value>> {
+    let e = engine(&s, &h)?;
+    if !s.generator && matches!(b, ChatDo::GoOn | ChatDo::Retry | ChatDo::Look { .. }) {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no generator is connected to write".into(),
+        ));
+    }
+    match b {
+        ChatDo::Stop => e.chat_stop(&c)?,
+        ChatDo::GoOn => e.chat_go_on(&c)?,
+        ChatDo::Retry => e.chat_retry(&c)?,
+        ChatDo::Redo => e.chat_redo(&c)?,
+        ChatDo::GoTo { turn } => e.chat_go_to(&c, &turn)?,
+        ChatDo::Live { on } => e.chat_live(&c, on)?,
+        ChatDo::Look { video } => e.chat_look(&c, video)?,
+        ChatDo::Background => e.chat_background(&c)?,
+        ChatDo::Note { who, text } => e.chat_note(&c, &who, &text)?,
+        ChatDo::Unnote { note } => e.chat_unnote(&c, &note)?,
+        ChatDo::Person { who, comes } => e.chat_person(&c, &who, comes)?,
+        ChatDo::Rename { name } => e.chat_rename(&c, &name)?,
+        ChatDo::Update => e.chat_update(&c)?,
+    }
+    Ok(Json(json!({})))
+}
+
+/// Gives back what the reader had written, to change and send again.
+async fn chat_undo(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    Ok(Json(json!({ "sent": engine(&s, &h)?.chat_undo(&c)? })))
+}
+
+async fn chat_delete(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    engine(&s, &h)?.chat_delete(&c)?;
+    Ok(Json(json!({})))
+}
+
+async fn chat_album(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    Ok(Json(json!(engine(&s, &h)?.chat_album(&c)?)))
+}
+
+#[derive(Deserialize)]
+struct DeleteMedia {
+    ids: Vec<String>,
+}
+
+async fn chat_delete_media(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+    Json(b): Json<DeleteMedia>,
+) -> R<Json<Value>> {
+    Ok(Json(
+        json!({ "deleted": engine(&s, &h)?.chat_delete_media(&c, &b.ids)? }),
+    ))
+}
+
+/// (Posted: the words looked for never go in an address, which logs and histories keep.)
+#[derive(Deserialize)]
+struct SearchBody {
+    words: String,
+}
+
+async fn chat_search(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+    Json(b): Json<SearchBody>,
+) -> R<Json<Value>> {
+    Ok(Json(json!(engine(&s, &h)?.chat_search(&c, &b.words)?)))
+}
+
 async fn queue(State(s): State<Shared>, Path(h): Path<String>) -> R<Json<Value>> {
     let e = engine(&s, &h)?;
     Ok(Json(
@@ -1548,6 +1748,37 @@ async fn ws(
     Ok(up.on_upgrade(move |sock| client(s, h, e, q.play, sock)))
 }
 
+/// Open for as long as someone types in the chat; nothing goes over it. (A socket, so it
+/// ends by itself with the page or the connection.)
+async fn chat_typing(
+    State(s): State<Shared>,
+    Path((h, c)): Path<(String, String)>,
+    up: WebSocketUpgrade,
+) -> R<Response> {
+    let e = engine(&s, &h)?;
+    Ok(up.on_upgrade(move |mut sock| async move {
+        e.chat_typing(&c, true);
+        // Once the story is locked this lets go of its key.
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let open = s.open.lock().expect("open").contains_key(&h);
+                    // (Sending also finds out a phone that's gone.)
+                    if !open || sock.send(WsMessage::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                }
+                m = sock.recv() => match m {
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                },
+            }
+        }
+        e.chat_typing(&c, false);
+    }))
+}
+
 async fn client(s: Shared, h: String, e: Engine, play: Option<String>, mut sock: WebSocket) {
     if let Some(o) = s.open.lock().expect("open").get_mut(&h) {
         o.clients += 1;
@@ -1620,6 +1851,8 @@ pub async fn reaper(s: Shared) {
                 .filter(|(_, o)| o.clients == 0)
                 .filter(|(_, o)| now.duration_since(o.last_activity) > s.idle_timeout)
                 .filter(|(_, o)| o.keep_until.is_none_or(|k| now > k))
+                // Pictures and videos asked for in a chat are finished first.
+                .filter(|(_, o)| !(s.generator && o.engine.chats_busy()))
                 .map(|(h, _)| h.clone())
                 .collect();
             doomed.iter().filter_map(|h| open.remove(h)).collect()

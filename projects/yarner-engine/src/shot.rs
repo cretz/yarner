@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    Graph, Hop, MediaKind, MediaStatus, Resolver, STYLE_PROMPT, Show, now_of, sheet_dated,
+    Graph, Hop, MediaKind, MediaStatus, Resolver, STYLE_PROMPT, Sheet, Show, now_of, sheet_dated,
+    write_on,
 };
 
 /// One subject in view: a person, creature or thing that matters to the shot.
@@ -27,6 +28,10 @@ pub struct Subject {
     /// no reference picture of them is needed, and a face one would be painted in).
     #[serde(default)]
     pub in_view: String,
+    /// What never changes about them: age, build, face, skin, hair. Apart from the rest,
+    /// so it's left out when a picture of them says it (see [`Shot::compose`]).
+    #[serde(default)]
+    pub face: String,
     #[serde(default)]
     pub look: String,
     #[serde(default)]
@@ -86,10 +91,11 @@ pub fn schema(video: bool) -> Value {
                 "properties": {
                     "who": s(80),
                     "in_view": {"type": "string", "enum": ["whole", "most", "face", "part"]},
-                    "look": s(600),
+                    "face": s(400),
+                    "look": s(1200),
                     "doing": s(500),
                 },
-                "required": ["who", "in_view", "look", "doing"],
+                "required": ["who", "in_view", "face", "look", "doing"],
             },
         },
         "place": s(700),
@@ -146,7 +152,7 @@ impl Shot {
             } else {
                 s.who.trim()
             };
-            if words(&s.look) < 8 {
+            if words(&s.look) + words(&s.face) < 8 {
                 gaps.push(format!(
                     "\"{who}\" has too little \"look\": say exactly how they look right now"
                 ));
@@ -186,8 +192,11 @@ impl Shot {
     }
 
     /// The description sent to the picture/video model: the shot, then what's in it,
-    /// the place and the rest (motion and sound last, for a video).
-    pub fn compose(&self, video: bool) -> String {
+    /// the place and the rest (motion and sound last, for a video). `pictured`: those whose
+    /// own reference picture goes along and shows their face. It isn't told in words as
+    /// well: those are never quite the picture's, and the picture model follows both
+    /// (2026-12-26 alpha: longer descriptions, and the author's face was lost).
+    pub fn compose(&self, video: bool, pictured: &[String]) -> String {
         fn part(s: &str) -> Option<String> {
             let s = s.trim().trim_end_matches(['.', ';', ',']).trim();
             (!s.is_empty()).then(|| format!("{s}."))
@@ -195,7 +204,10 @@ impl Shot {
         let mut out: Vec<String> = Vec::new();
         out.extend(part(&self.camera));
         for s in &self.subjects {
-            let body = [s.look.trim(), s.doing.trim()]
+            let shown = !s.in_view.trim().eq_ignore_ascii_case("part")
+                && pictured.iter().any(|n| names_match(&s.who, n));
+            let face = if shown { "" } else { s.face.trim() };
+            let body = [face, s.look.trim(), s.doing.trim()]
                 .into_iter()
                 .filter(|x| !x.is_empty())
                 .map(|x| x.trim_end_matches(['.', ';', ',']))
@@ -296,6 +308,8 @@ pub fn turn(
     objects: &[String],
     refs: &[String],
     lines: &[String],
+    changes: &Sheet,
+    pictured: &[String],
     seconds: f32,
 ) -> String {
     let video = kind == MediaKind::Video;
@@ -333,18 +347,25 @@ pub fn turn(
     }
     let res = Resolver::new(graph, path, None);
     let said = format!("{} {} {}", idea, objects.join(" "), lines.join(" ")).to_lowercase();
+    let words: std::collections::HashSet<String> =
+        crate::model::name_words(&said).into_iter().collect();
+    // Named here in full or in part ("Ruth" for "Ruth Calder").
     let in_view: Vec<_> = res
         .objects()
         .into_iter()
         .filter(|o| {
             let n = o.name.to_lowercase();
-            !n.is_empty() && said.contains(&n)
+            !n.is_empty()
+                && (said.contains(&n)
+                    || crate::model::name_words(&n)
+                        .iter()
+                        .any(|w| words.contains(w)))
         })
         .collect();
-    let sheet = sheet_dated(graph, path);
+    // As of this very beat: what it changes shows in its picture.
+    let mut sheet = sheet_dated(graph, path);
+    write_on(&mut sheet, changes);
     // Anyone the story made up along the way (not set up), named here, with a sheet entry.
-    let words: std::collections::HashSet<String> =
-        crate::model::name_words(&said).into_iter().collect();
     let invented: Vec<&String> = sheet
         .keys()
         .filter(|k| !matches!(k.as_str(), "player" | "story" | "notes"))
@@ -363,40 +384,55 @@ pub fn turn(
         t.push_str("\n# WHO AND WHAT MAY BE IN VIEW (from the story; describe only what is actually in this shot. \"Now\" is how they look at this point in the story: keep it exactly, unless this moment changes it)\n");
         for o in &in_view {
             t.push_str(&format!("- {}: {}\n", o.name, o.description.trim()));
+            if pictured.contains(&o.name) {
+                t.push_str("  (Their own picture goes with this shot and shows their face.)\n");
+            }
             let now = now_of(&sheet, &o.name);
             if !now.is_empty() {
                 t.push_str(&format!("  Now: {}\n", now.join("; ")));
             }
         }
-        for k in invented {
+        for k in &invented {
             t.push_str(&format!("- {k}\n  Now: {}\n", now_of(&sheet, k).join("; ")));
         }
     }
-    // The last pictures on this path, for continuity (the place, the looks).
+    // For continuity: the last picture, and for each one that may be in view the last
+    // picture that shows it, however long ago (2026-12-26: only the last two, cut short, so
+    // whatever wasn't in those was made up again and came out different).
+    let mut left: Vec<&str> = in_view
+        .iter()
+        .map(|o| o.name.as_str())
+        .chain(invented.iter().map(|k| k.as_str()))
+        .collect();
     let mut last: Vec<&str> = Vec::new();
     for h in path.iter().rev() {
-        let Some(b) = graph.beats.get(&h.beat) else {
+        let Some(m) = graph
+            .beats
+            .get(&h.beat)
+            .and_then(|b| match &b.show {
+                Show::New { media } | Show::Reuse { media } => graph.media.get(media),
+                Show::Keep => None,
+            })
+            .filter(|m| m.status != MediaStatus::Failed && !m.prompt.trim().is_empty())
+        else {
             continue;
         };
-        let shown = match &b.show {
-            Show::New { media } | Show::Reuse { media } => Some(media),
-            Show::Keep => None,
-        };
-        if let Some(m) = shown
-            .and_then(|id| graph.media.get(id))
-            .filter(|m| m.status != MediaStatus::Failed && !m.prompt.trim().is_empty())
-            && !last.contains(&m.prompt.as_str())
-        {
+        let before = left.len();
+        let prompt = m.prompt.to_lowercase();
+        left.retain(|n| {
+            !m.objects.iter().any(|o| crate::model::same_name(o, n))
+                && !prompt.contains(&n.to_lowercase())
+        });
+        if (last.is_empty() || left.len() < before) && !last.contains(&m.prompt.as_str()) {
             last.push(&m.prompt);
         }
-        if last.len() >= 2 {
+        if left.is_empty() {
             break;
         }
     }
     if !last.is_empty() {
-        t.push_str("\n# THE LAST PICTURES ON SCREEN (most recent first; keep the place and looks consistent unless the story changed them, but frame this one differently: another angle, distance or composition, another expression or action, so it never looks like a copy of them)\n");
+        t.push_str("\n# EARLIER PICTURES (most recent first; the last one of each person, thing and place that may be in view). The same person, thing or place looks the same in this one: carry over every detail of them that still holds, in the same words, change what the story has changed since, and add whatever is still missing. Only the moment is new: another angle, distance or composition, another expression or action, never a copy.\n");
         for p in &last {
-            let p: String = p.chars().take(700).collect();
             t.push_str(&format!("- {}\n", p.trim()));
         }
     }
@@ -406,6 +442,10 @@ pub fn turn(
         .filter(|s| !s.is_empty())
     {
         t.push_str(&format!("\n# STYLE\n{s}\n"));
+    }
+    // (Last, where it's kept to.)
+    if in_view.iter().any(|o| pictured.contains(&o.name)) {
+        t.push_str("\nNothing of the face, skin, hair, age or build of anyone whose own picture goes along stands in \"look\", \"doing\" or \"details\": only in \"face\". (Their expression is part of \"doing\".)\n");
     }
     t.push_str(if video {
         "\nReply with only the shot JSON object, with \"motion\", \"timeline\" and \"sound\".\n"
@@ -422,28 +462,48 @@ pub fn guide() -> String {
         "# WRITING THE SHOT
 After some beats you are asked (a turn starting \"{HEADING}\") to write out the new picture or video that beat shows, for the picture or video model. That model has never read the story and sees nothing but your words (and the reference pictures named): whatever you leave out is missing or made up, and a name alone means nothing to it. Describe exactly what is on screen at that moment, concretely and specifically, as a director briefs a painter or a film crew: plain visual words, specific colours, materials, shapes and positions, never vague ones (\"nice clothes\", \"a room\"). Show that exact moment, not a portrait from the setup: start from what you know of each one, then change whatever the moment changes (what is worn, held or carried and how, posture, state), and describe only the state it is in now: never both the old and the new (not a hat \"on the head\" and \"in the hand\"). Check it against your lines: whatever they say is visible now (someone sitting, something in a hand, a light on) must be in the shot.
 
-Reply to that turn with only a JSON object:
-- \"camera\": the framing (close-up, medium or wide shot), the angle, and where things sit in the frame.
-- \"subjects\": each person, creature or thing that matters and is visible in this shot (only those; an empty list if no one is in it). The player (\"you\") is the camera, never a subject: if their hands or body show, say so in \"details\": {{\"who\": name, \"in_view\": how much of them is in view (\"whole\", \"most\", \"face\", or \"part\": only a hand, a back, a corner, or the inside or one piece of something, like a room of a house or the hold of a ship), \"look\": exactly how they look right now (build, age, face, hair, clothing and its colours, what they wear or carry, any visible state; for a thing its shape, size, material, colour and condition), \"doing\": first the body position (sitting, standing, kneeling, lying, walking, leaning on...), then the pose, expression, where they look, what they are doing with their hands, and where they are in the frame}}.
-- \"place\": where it is, the time of day, the light (its source, colour and direction), the weather, and the background in detail.
-- \"details\": anything else in view that matters to this moment.
-- \"mood\": the feeling and the colour palette.
-- \"state\" (optional): anything this shot shows that the state sheet doesn't have yet or has differently (what you made up for it, like clothes for the occasion), written as the storyteller writes the sheet.
-For a video, also:
-- \"motion\": the overall movement and what the camera does (still, pan, push in).
-- \"timeline\": the clip second by second, in order, covering all of it (the turn says how long it lasts): [{{\"at\": \"0-1 s\", \"what\": exactly what is seen and heard then}}, ...], at least three moments. Anyone speaking on screen: NAME says: \"their exact words\" in the moment they say them (from your lines).
-- \"sound\": everything heard besides the words spoken (those are in the timeline, once): the ambient sound, sound effects and any music, and how loud. \"none\" only for a silent shot.
-
-Examples, for a made-up scene (match their detail, not their content).
-A picture: {EXAMPLE_IMAGE}
-A video: {EXAMPLE_VIDEO}
-"
+{}",
+        fields(
+            "The player (\"you\") is the camera, never a subject: if their hands or body show, say so in \"details\"",
+            " (optional): anything this shot shows that the state sheet doesn't have yet or has differently (what you made up for it, like clothes for the occasion), written as the storyteller writes the sheet.",
+            true,
+        )
     )
 }
 
-const EXAMPLE_IMAGE: &str = r#"{"camera":"Medium shot at eye level, the baker on the left third, the doorway and street behind her on the right.","subjects":[{"who":"Old baker","in_view":"most","look":"A broad woman in her sixties, short grey hair under a flour-dusted blue headscarf, round red cheeks, a white apron over a rust-orange wool dress, sleeves rolled to the elbow, forearms white with flour","doing":"Leaning on the counter with both hands, smiling warmly, looking straight at the viewer as if greeting a customer"}],"place":"A small stone bakery at dawn: warm yellow light from the oven glow on the left, cool blue morning light through the open door, wooden shelves of round loaves, a chalkboard menu, a cobbled street outside still wet from rain.","details":"A tray of steaming bread on the counter, a tabby cat asleep on a flour sack in the corner.","mood":"Cosy and welcoming; warm ambers against cool blues."}"#;
+/// What a shot's fields are, with examples. `unseen`: who never is a subject; `state`:
+/// what goes in that field.
+fn fields(unseen: &str, state: &str, video: bool) -> String {
+    let (more, example) = if video {
+        (VIDEO_FIELDS, format!("A video: {EXAMPLE_VIDEO}\n"))
+    } else {
+        ("\n", String::new())
+    };
+    format!(
+        "Reply to that turn with only a JSON object:
+- \"camera\": the framing (close-up, medium or wide shot), the angle, and where things sit in the frame.
+- \"subjects\": each person, creature or thing that matters and is visible in this shot (only those; an empty list if no one is in it). {unseen}: {{\"who\": name, \"in_view\": how much of them is in view (\"whole\", \"most\", \"face\", or \"part\": only a hand, a back, a corner, or the inside or one piece of something, like a room of a house or the hold of a ship), \"face\": what never changes about a person or creature: age, build, face, skin and hair (empty for a thing), \"look\": everything else of how they look right now, down to what a painter would have to ask: everything the story says of them that shows here (a short note is only the start: say its material, exact colour, cut or shape, fastenings, wear and marks), and everything else visible (for a person all they wear and carry; for a thing its size, shape, material, colour and condition), \"doing\": first the body position (sitting, standing, kneeling, lying, walking, leaning on...), then the pose, expression, where they look, what they are doing with their hands, and where they are in the frame}}.
+- \"place\": where it is, the time of day, the light (its source, colour and direction), the weather, and the background in detail.
+- \"details\": anything else in view that matters to this moment, each thing described as exactly.
+- \"mood\": the feeling and the colour palette.
+- \"state\"{state}
+{more}Examples, for a made-up scene (match their detail, not their content).
+A picture: {EXAMPLE_IMAGE}
+{example}"
+    )
+}
 
-const EXAMPLE_VIDEO: &str = r#"{"camera":"Medium shot at eye level, the baker on the left third, the doorway behind her on the right.","subjects":[{"who":"Old baker","in_view":"most","look":"A broad woman in her sixties, short grey hair under a flour-dusted blue headscarf, round red cheeks, a white apron over a rust-orange wool dress, sleeves rolled to the elbow","doing":"Behind the counter, lifting a steaming loaf from a tray, then looking up at the viewer with a warm smile"}],"place":"A small stone bakery at dawn: warm oven glow from the left, cool blue light through the open door, shelves of round loaves, a wet cobbled street outside.","details":"Steam curling from the tray, a tabby cat on a flour sack.","mood":"Cosy and welcoming; warm ambers against cool blues.","motion":"She lifts the loaf, turns it in her hands and leans toward the viewer; the camera pushes in slowly.","timeline":[{"at":"0-1 s","what":"She lifts a steaming loaf from the tray with both hands, steam curling up past her face"},{"at":"1-3 s","what":"She turns the loaf to show its golden crust and looks up at the viewer, smiling; Old baker says: \"First batch of the day, still warm.\""},{"at":"3-5 s","what":"She sets the loaf on the counter and leans forward on her floury hands, still smiling, as the cat lifts its head"}],"sound":"A crackling oven, rain dripping softly outside, a distant church bell, no music."}"#;
+/// What a video's fields are besides.
+const VIDEO_FIELDS: &str = "For a video, also:
+- \"motion\": the overall movement and what the camera does (still, pan, push in).
+- \"timeline\": the clip second by second, in order, covering all of it (the turn says how long it lasts): [{\"at\": \"0-1 s\", \"what\": exactly what is seen and heard then}, ...], at least three moments. Anyone speaking on screen: NAME says: \"their exact words\" in the moment they say them (from your lines).
+- \"sound\": everything heard besides the words spoken (those are in the timeline, once): the ambient sound, sound effects and any music, and how loud. \"none\" only for a silent shot.
+
+";
+
+const EXAMPLE_IMAGE: &str = r#"{"camera":"Medium shot at eye level, the baker on the left third, the doorway and street behind her on the right.","subjects":[{"who":"Old baker","in_view":"most","face":"A broad woman in her sixties, round red cheeks, deep laugh lines, short grey hair","look":"A faded blue cotton headscarf dusted with flour and knotted at the nape; a rust-orange wool dress, coarse weave, round neck, sleeves rolled to the elbow, forearms white with flour; over it a white linen apron, bib to knee, singed brown at the hem, strings tied in front","doing":"Leaning on the counter with both hands, smiling warmly, looking straight at the viewer as if greeting a customer"}],"place":"A small stone bakery at dawn: warm yellow light from the oven glow on the left, cool blue morning light through the open door, wooden shelves of round loaves, a chalkboard menu, a cobbled street outside still wet from rain.","details":"On the counter a dented black iron tray of six round loaves, crusts dark gold and split in a cross, steaming; in the corner a thin brown tabby cat asleep on a burlap flour sack.","mood":"Cosy and welcoming; warm ambers against cool blues."}"#;
+
+const EXAMPLE_VIDEO: &str = r#"{"camera":"Medium shot at eye level, the baker on the left third, the doorway behind her on the right.","subjects":[{"who":"Old baker","in_view":"most","face":"A broad woman in her sixties, round red cheeks, deep laugh lines, short grey hair","look":"A faded blue cotton headscarf dusted with flour and knotted at the nape; a rust-orange wool dress, coarse weave, round neck, sleeves rolled to the elbow; over it a white linen apron, bib to knee, singed brown at the hem, strings tied in front","doing":"Behind the counter, lifting a steaming loaf from a tray, then looking up at the viewer with a warm smile"}],"place":"A small stone bakery at dawn: warm oven glow from the left, cool blue light through the open door, shelves of round loaves, a wet cobbled street outside.","details":"Steam curling from the tray, a tabby cat on a flour sack.","mood":"Cosy and welcoming; warm ambers against cool blues.","motion":"She lifts the loaf, turns it in her hands and leans toward the viewer; the camera pushes in slowly.","timeline":[{"at":"0-1 s","what":"She lifts a steaming loaf from the tray with both hands, steam curling up past her face"},{"at":"1-3 s","what":"She turns the loaf to show its golden crust and looks up at the viewer, smiling; Old baker says: \"First batch of the day, still warm.\""},{"at":"3-5 s","what":"She sets the loaf on the counter and leans forward on her floury hands, still smiling, as the cat lifts its head"}],"sound":"A crackling oven, rain dripping softly outside, a distant church bell, no music."}"#;
 
 #[cfg(test)]
 mod tests {
@@ -504,6 +564,56 @@ mod tests {
         bounded(&schema(true));
     }
 
+    /// All the story knows of who is in view reaches the shot, however much there is, and
+    /// as this very beat leaves it.
+    #[test]
+    fn the_shot_is_told_everything_known_as_of_its_own_beat() {
+        let entry = |xs: &[(&str, &str)]| -> Sheet {
+            let e = xs
+                .iter()
+                .map(|(a, v)| (a.to_string(), v.to_string()))
+                .collect();
+            [("Ruth Calder".to_string(), e)].into()
+        };
+        let mut g = Graph::default();
+        let mut sheet = entry(&[("wearing", "a grey nightgown"), ("zip", "undone")]);
+        for i in 0..30 {
+            sheet
+                .get_mut("Ruth Calder")
+                .unwrap()
+                .insert(format!("mark {i:02}"), format!("scar {i:02}"));
+        }
+        g.beats.insert(
+            "b1".into(),
+            serde_json::from_value(json!({
+                "id": "b1", "origin": null, "epoch": 0, "lines": [], "show": Show::Keep,
+                "next": crate::model::Next::End, "pending": false, "at": 0, "sheet": sheet,
+            }))
+            .unwrap(),
+        );
+        let path = [Hop {
+            beat: "b1".into(),
+            exit: None,
+        }];
+        let t = turn(
+            &g,
+            &path,
+            MediaKind::Image,
+            "Ruth at the door",
+            &[],
+            &[],
+            &[],
+            &entry(&[("wearing", "a red coat"), ("zip", "")]),
+            &[],
+            0.0,
+        );
+        for i in 0..30 {
+            assert!(t.contains(&format!("scar {i:02}")), "{i}: {t}");
+        }
+        assert!(t.contains("wearing: a red coat"), "{t}");
+        assert!(!t.contains("nightgown") && !t.contains("undone"), "{t}");
+    }
+
     #[test]
     fn a_thin_shot_names_its_gaps_and_a_full_one_has_none() {
         let thin = Shot {
@@ -552,7 +662,7 @@ mod tests {
     #[test]
     fn the_description_leads_with_the_shot_and_ends_with_sound() {
         let s = parse(EXAMPLE_VIDEO).unwrap();
-        let p = s.compose(true);
+        let p = s.compose(true, &[]);
         assert!(p.starts_with("Medium shot"), "{p}");
         assert!(p.contains("Old baker: A broad woman"), "{p}");
         assert!(p.contains("Motion: She lifts"), "{p}");
@@ -560,8 +670,19 @@ mod tests {
         assert!(p.contains("Timeline: 0-1 s: She lifts"), "{p}");
         assert_eq!(p.matches("Old baker says:").count(), 1, "{p}");
         assert!(p.trim_end().ends_with("no music."), "{p}");
-        let img = parse(EXAMPLE_IMAGE).unwrap().compose(false);
+        let img = parse(EXAMPLE_IMAGE).unwrap().compose(false, &[]);
         assert!(!img.contains("Motion:") && !img.contains("Sound:"), "{img}");
         assert!(img.split_whitespace().count() > 80, "{img}");
+        // Her own picture goes along: the face is the picture's to say, the rest is told.
+        let pictured = ["The Baker".to_string()];
+        let img = parse(EXAMPLE_IMAGE).unwrap().compose(false, &pictured);
+        assert!(
+            !img.contains("red cheeks") && img.contains("headscarf"),
+            "{img}"
+        );
+        // Only a hand of hers in view: no picture of her goes.
+        let mut part = parse(EXAMPLE_IMAGE).unwrap();
+        part.subjects[0].in_view = "part".into();
+        assert!(part.compose(false, &pictured).contains("red cheeks"));
     }
 }

@@ -21,6 +21,8 @@ export interface Sound {
   /** Stop everything and let go (leaving the play screen). */
   dispose(): void;
   setVolume(v: number): void;
+  /** Hold everything where it is, or let it go on. */
+  hold(on: boolean): void;
 }
 
 export function sound(url: (id: string) => string): Sound {
@@ -35,8 +37,16 @@ export function sound(url: (id: string) => string): Sound {
   // the background or the screen locked: 2026-11-29 alpha, voices silent until a reload):
   // tried again on the reader's next touch, while it's still the one wanted.
   const blocked = new Set<HTMLAudioElement>();
+  // On hold: what was playing, or was asked for since, plays once it's let go.
+  let holding = false;
+  const held = new Set<HTMLAudioElement>();
+  const forget = (a: HTMLAudioElement) => {
+    blocked.delete(a);
+    held.delete(a);
+  };
   const play = (a: HTMLAudioElement) => {
     blocked.delete(a);
+    if (holding) return void held.add(a);
     a.play().catch((e: unknown) => {
       if (e instanceof DOMException && e.name === "NotAllowedError") blocked.add(a);
     });
@@ -64,13 +74,13 @@ export function sound(url: (id: string) => string): Sound {
 
   const stopVoice = () => {
     voice?.pause();
-    if (voice) blocked.delete(voice);
+    if (voice) forget(voice);
     voice = null;
   };
   const stopEffects = () => {
     for (const a of effects) {
       a.pause();
-      blocked.delete(a);
+      forget(a);
     }
     effects.clear();
   };
@@ -97,7 +107,7 @@ export function sound(url: (id: string) => string): Sound {
       if (bg) {
         const old = bg;
         clearInterval(old.timer);
-        blocked.delete(old.el);
+        forget(old.el);
         fade(old.el, 0, () => old.el.pause());
         bg = null;
       }
@@ -118,13 +128,28 @@ export function sound(url: (id: string) => string): Sound {
       if (bg) {
         clearInterval(bg.timer);
         bg.el.pause();
-        blocked.delete(bg.el);
+        forget(bg.el);
         bg = null;
       }
     },
     dispose() {
       this.stop();
       for (const ev of TOUCHES) document.removeEventListener(ev, retry, { capture: true });
+    },
+    hold(on) {
+      if (on === holding) return;
+      holding = on;
+      if (on) {
+        for (const a of [voice, bg?.el, ...effects])
+          if (a && !a.paused && !a.ended) {
+            a.pause();
+            held.add(a);
+          }
+        return;
+      }
+      const again = [...held];
+      held.clear();
+      for (const a of again) play(a);
     },
     setVolume(v) {
       volume = Math.max(0, Math.min(1, v));

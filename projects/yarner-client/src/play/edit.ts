@@ -1,9 +1,6 @@
 // Edit mode: a side panel for the current beat. Re-run, fork, versions, the setup as it
-// applies here (edit from here or everywhere, with history), state notes and the queue.
+// applies here (edit from here or everywhere, with history) and state notes.
 
-import type { StoryInfo } from "../api.ts";
-import { gpuControl } from "../gpu.ts";
-import { movieKeep, storyKeep } from "../keep.ts";
 import type {
   Anchor,
   MediaAbout,
@@ -12,14 +9,13 @@ import type {
   PlayView,
   PromptRev,
   PromptView,
-  QueueEntry,
   Scope,
   SetupView,
   Took,
-  Writing,
 } from "../api.ts";
 import type { Editor } from "../source.ts";
 import {
+  placeBar,
   action,
   batch,
   bind,
@@ -41,16 +37,10 @@ import { storySettingsCard } from "../screens/setup.ts";
 
 export interface EditCtx {
   edit: Editor;
-  /** The story's info (background generation's time left). */
-  info: () => Promise<StoryInfo>;
   play: string;
   view: () => PlayView | null;
   load: (p: Promise<PlayView>, toEnd?: boolean) => Promise<PlayView>;
-  queue: () => QueueEntry[];
-  writing: () => Writing | null;
   setupTick: () => number;
-  /** The story map (in edit mode: jump anywhere). */
-  map?: () => void;
   close: () => void;
   /** A movie (each screen is a clip) instead of a story: its own tabs and words. */
   movie?: boolean;
@@ -58,13 +48,12 @@ export interface EditCtx {
   where?: () => string | null;
 }
 
-type Tab = "screen" | "setup" | "settings" | "notes" | "queue";
+type Tab = "screen" | "setup" | "settings" | "notes";
 const tabs = (movie: boolean): [Tab, string][] => [
   ["screen", movie ? "This clip" : "This screen"],
   ["setup", "Setup"],
   ["settings", "Settings"],
   ["notes", movie ? "Plan" : "Notes"],
-  ["queue", "Queue"],
 ];
 
 /** How long a screen's (or clip's) parts took to make, in a line; "" when nothing's known. */
@@ -89,49 +78,6 @@ export function tookLine(t: Took | undefined, movie: boolean): string {
 /** The tab Edit last showed: it opens there again. */
 const lastTab = signal<Tab>("screen");
 
-/** Keep the screen on while Edit's queue is open and in view (watching the work go by on
- * a phone, the screen went dark). Let go once it's closed, another tab is picked or the
- * page is hidden; a browser that won't (an untrusted certificate, no support) is fine. */
-export function queueWakeLock(editing: () => boolean): void {
-  type Sentinel = {
-    release(): Promise<void>;
-    addEventListener(t: "release", f: () => void): void;
-  };
-  const wl = (
-    navigator as unknown as {
-      wakeLock?: { request(t: "screen"): Promise<Sentinel> };
-    }
-  ).wakeLock;
-  if (!wl) return;
-  const visible = signal(document.visibilityState === "visible");
-  document.addEventListener("visibilitychange", () =>
-    visible.set(document.visibilityState === "visible"),
-  );
-  let held: Sentinel | null = null;
-  let want = false;
-  effect(() => {
-    want = editing() && lastTab() === "queue" && visible();
-    if (want && !held)
-      wl.request("screen").then(
-        (s) => {
-          if (want && !held) {
-            held = s;
-            // The browser lets go by itself when the page is hidden: asked again on return.
-            s.addEventListener("release", () => {
-              if (held === s) held = null;
-            });
-          } else void s.release().catch(() => {});
-        },
-        () => {},
-      );
-    if (!want && held) {
-      const s = held;
-      held = null;
-      void s.release().catch(() => {});
-    }
-  });
-}
-
 interface Work {
   kind: "rerun" | "fork";
   key: string;
@@ -144,6 +90,7 @@ export function promptTitle(id: string, movie = false): string {
   if (id.startsWith("here:")) return "Direction for one beat";
   if (id === "media") return "Pictures and video";
   if (id === "steer") return "Steer (from here on)";
+  if (id === "outline") return "Outline";
   if (id === "pictures") return "Steer for pictures and video (from here on)";
   if (id.startsWith("next:")) return "Steer (the next beat)";
   return "Direction";
@@ -213,6 +160,11 @@ export function editPanel(ctx: EditCtx): Node {
   const beatSection = h(
     "section",
     null,
+    when(
+      () => !beat(),
+      () =>
+        h("p", { class: "muted" }, `The first ${what} is being made. It can be edited here then.`),
+    ),
     h(
       "div",
       { class: "badges" },
@@ -315,6 +267,8 @@ export function editPanel(ctx: EditCtx): Node {
     (setup()?.prompts ?? [])
       .map((p) => p.id)
       .filter((id) => !(movie && id === "media"))
+      // (Under Notes, as it stands now.)
+      .filter((id) => id !== "outline")
       .join("\n"),
   );
   const objectIds = computed(() => (setup()?.objects ?? []).map((o) => o.id).join("\n"));
@@ -373,9 +327,7 @@ export function editPanel(ctx: EditCtx): Node {
     setup: setupSection,
     settings: settingsSection,
     notes: stateSection(ctx),
-    queue: queueSection(ctx),
   };
-  const working = () => ctx.queue().filter((j) => !j.lined).length;
   return h(
     "div",
     {
@@ -384,36 +336,7 @@ export function editPanel(ctx: EditCtx): Node {
       "aria-label": "Edit",
       onClick: (e: Event) => e.stopPropagation(),
     },
-    h(
-      "header",
-      null,
-      h(
-        "div",
-        { class: "grow" },
-        h("h2", null, "Edit"),
-        h("small", { class: "muted" }, movie ? "The movie is paused" : "Play is paused"),
-      ),
-      ctx.map
-        ? h(
-            "button",
-            {
-              class: "map-open",
-              title: movie ? "Map of the movie: jump anywhere (M)" : "Story map: jump anywhere (M)",
-              onClick: ctx.map,
-            },
-            "Map",
-          )
-        : null,
-      h(
-        "button",
-        {
-          class: "icon close",
-          title: "Leave edit mode (E)",
-          onClick: ctx.close,
-        },
-        "×",
-      ),
-    ),
+    placeBar("Edit", ctx.close),
     h(
       "nav",
       { class: "edit-tabs", role: "tablist" },
@@ -428,9 +351,6 @@ export function editPanel(ctx: EditCtx): Node {
             onClick: () => lastTab.set(t),
           },
           name,
-          t === "queue"
-            ? h("span", { class: "count" }, () => (working() ? String(working()) : ""))
-            : null,
         ),
       ),
     ),
@@ -889,6 +809,51 @@ function wholePlan(ctx: EditCtx): Node {
   );
 }
 
+/** The story still to come, scene by scene: closed until asked for (it gives it away). */
+function outlineSection(ctx: EditCtx): Node {
+  const draft = signal("");
+  const stands = computed(() => ctx.view()?.outline ?? "");
+  effect(() => draft.set(stands()));
+  return h(
+    "div",
+    null,
+    h("h3", null, "The outline"),
+    when(
+      () => !stands(),
+      () => h("p", { class: "muted small" }, "Not written yet: it comes with the next scene."),
+    ),
+    when(
+      () => !!stands(),
+      () =>
+        h(
+          "details",
+          { "data-outline": "" },
+          h("summary", null, "Show it (spoilers)"),
+          h(
+            "p",
+            { class: "muted small" },
+            "Where the story goes from here. Change it and what comes next is written to fit.",
+          ),
+          h("textarea", { name: "outline", rows: 16, ...bind(draft) }),
+          action(
+            "Save the outline",
+            async () => {
+              const at = ctx.view()?.beat?.id;
+              if (!at || !draft().trim()) return;
+              await ctx.edit.setPrompt("outline", draft(), at, "from_here");
+              toast("Saved: the story follows it from this screen on.");
+            },
+            {
+              class: "primary",
+              name: "save-outline",
+              disabled: () => !draft().trim() || draft() === stands(),
+            },
+          ),
+        ),
+    ),
+  );
+}
+
 function stateSection(ctx: EditCtx): Node {
   return h(
     "section",
@@ -926,75 +891,6 @@ function stateSection(ctx: EditCtx): Node {
             ([k, v]) => [h("dt", null, k), h("dd", null, v)],
           ),
         ),
-    ctx.movie ? wholePlan(ctx) : null,
-  );
-}
-
-function queueSection(ctx: EditCtx): Node {
-  const clock = (x: number) => {
-    const t = Math.round(x);
-    return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
-  };
-  const kindWord = (k: QueueEntry["kind"]) =>
-    k === "image" ? "picture" : k === "video" ? "video" : k === "text" ? "writing" : "job";
-  const row = (j: QueueEntry) =>
-    h(
-      "li",
-      { "class:running": j.running, "class:lined": !!j.lined },
-      h(
-        "div",
-        { class: "q-head" },
-        h("span", { class: "q-label" }, j.label ?? kindWord(j.kind)),
-        h(
-          "span",
-          { class: "q-time" },
-          j.running
-            ? (j.progress != null ? `${Math.round(j.progress * 100)}% · ` : "") +
-                (j.secs != null ? clock(j.secs) : "")
-            : j.lined
-              ? "waiting for a slot"
-              : `in line${j.secs != null ? ` · ${clock(j.secs)}` : ""}`,
-        ),
-      ),
-      h(
-        "div",
-        { class: "q-meta muted" },
-        `${kindWord(j.kind)} · priority ${j.priority}`,
-        j.priority >= 1000 ? h("span", { class: "badge warn" }, "you're waiting") : null,
-      ),
-      j.running
-        ? h(
-            "div",
-            { class: "q-bar", "class:unknown": j.progress == null },
-            h("div", {
-              style: `width:${Math.round((j.progress ?? 0) * 100)}%`,
-            }),
-          )
-        : null,
-    );
-  const sent = () => ctx.queue().filter((j) => !j.lined);
-  const lined = () => ctx.queue().filter((j) => j.lined);
-  return h(
-    "section",
-    null,
-    gpuControl(),
-    ctx.movie ? movieKeep(ctx.edit, ctx.info) : storyKeep(ctx.edit, ctx.info),
-    () => (ctx.queue().length ? null : h("p", { class: "muted small" }, "Idle: nothing to make.")),
-    () => (sent().length ? h("h3", null, "Being made") : null),
-    h("ul", { class: "queue" }, each(sent, row)),
-    () => (lined().length ? h("h3", null, "Lined up next") : null),
-    h("ul", { class: "queue" }, each(lined, row)),
-    () => {
-      const w = ctx.writing();
-      if (!w || ctx.movie) return null;
-      const s = (x: number) => `${x < 10 ? x.toFixed(1) : Math.round(x)}s`;
-      return h(
-        "p",
-        { class: "muted small", "data-writing": "" },
-        `Beats take about ${s(w.wall_secs)}, first line after ${s(w.first_line_secs)}; ` +
-          `${Math.round(w.resumed * 100)}% continued from cache (last ${w.samples}).`,
-      );
-    },
-    h("p", { class: "muted small" }, "Updates every couple of seconds."),
+    ctx.movie ? wholePlan(ctx) : outlineSection(ctx),
   );
 }

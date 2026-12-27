@@ -1,14 +1,13 @@
-// Story home: start (from the beginning), load a save, play & edit (the author's place),
-// set up, export, lock. Playing keeps no hidden place: where you are lasts until you
-// leave, unless you save it.
+// Story home: playing it, what's done to it as a whole, and what those open. Playing keeps
+// no hidden place: where you are lasts until you leave, unless you save it.
 
 import type { Kind, StoryInfo } from "../api.ts";
 import { storyKeep } from "../keep.ts";
 import { slotGrid } from "../play/overlays.ts";
 import type { Nav } from "../main.ts";
+import { entries, homeName, pageBar } from "../menu.ts";
 import type { Editor, Source } from "../source.ts";
 import { action, h, modal, onCleanup, signal, toast, untrack, type Signal } from "../ui.ts";
-import { openExport } from "./export.ts";
 import { forgetStory } from "./title.ts";
 
 /** The playthrough a player plays in (started fresh each time, or from a save). */
@@ -31,56 +30,28 @@ export async function authorPlay(src: Source): Promise<string> {
 
 export function homeScreen(src: Source, nav: Nav): Node {
   const info = signal<StoryInfo | null>(null);
-  const backdrop = signal<string | null>(null);
-  const reload = async () => {
-    const i = await src.info();
-    info.set(i);
-    const author = i.plays.find((p) => p.name === AUTHOR);
-    if (author && !backdrop.peek()) {
-      const v = await src.play(author.id).catch(() => null);
-      const m = v?.beat?.screen;
-      if (m?.status === "ready" && m.kind === "image") backdrop.set(src.mediaUrl(m.id));
-    }
-  };
+  const reload = async () => info.set(await src.info());
   reload().catch((e: Error) => toast(e.message, "error"));
   // Being connected counts as attending the story (it stays unlocked).
-  onCleanup(src.subscribe(null, (m) => m.type === "error" && toast(m.message, "error")));
-
-  const newPlay = async () => {
-    // Starting over drops where the reader is now (only saves keep it): ask first.
-    const going = info()?.plays.some((x) => x.name === PLAYER && x.path.length > 0);
-    if (
-      going &&
-      !confirm("Start over from the beginning? Where you are now is lost unless you saved it.")
-    )
-      return;
-    nav.go({ to: "play", play: await freshPlay(src) });
-  };
+  onCleanup(src.subscribe(null, () => {}));
 
   return h(
     "div",
-    { class: "home" },
-    () =>
-      backdrop()
-        ? h("div", {
-            class: "home-backdrop",
-            style: `background-image:url("${backdrop()}")`,
-          })
-        : null,
-    h("div", { class: "home-shade" }),
-    () => {
+    { class: "place" },
+    pageBar(src, nav, "story", homeName("story")),
+    h("div", { class: "home" }, h("div", { class: "home-shade" }), () => {
       const i = info();
       if (!i) return h("div", { class: "home-card" }, h("p", { class: "muted" }, "Opening..."));
-      return untrack(() => homeCard(src, nav, i, newPlay));
-    },
+      return untrack(() => homeCard(src, nav, i));
+    }),
   );
 }
 
-function homeCard(src: Source, nav: Nav, i: StoryInfo, newPlay: () => Promise<void>): Node {
+function homeCard(src: Source, nav: Nav, i: StoryInfo): Node {
   return h(
     "div",
     { class: "home-card" },
-    h("p", { class: "eyebrow" }, "yarner"),
+    h("p", { class: "eyebrow" }, "yarner · story"),
     h("h1", { class: "story-title" }, i.title || "Untitled"),
     h(
       "p",
@@ -92,98 +63,7 @@ function homeCard(src: Source, nav: Nav, i: StoryInfo, newPlay: () => Promise<vo
         : "No saves yet",
       i.started ? "" : ". The story hasn't started yet.",
     ),
-    h(
-      "div",
-      { class: "menu" },
-      // Where the player left off (leaving the play screen doesn't lose the place).
-      (() => {
-        const p = i.plays.find((x) => x.name === PLAYER && x.path.length > 0);
-        return p
-          ? h(
-              "button",
-              {
-                class: "menu-item primary",
-                title: "Carry on where you left off",
-                onClick: () => nav.go({ to: "play", play: p.id }),
-              },
-              "Continue",
-            )
-          : null;
-      })(),
-      action(
-        i.plays.some((x) => x.name === PLAYER && x.path.length > 0) ? "Start over" : "Start",
-        newPlay,
-        {
-          class: i.plays.some((x) => x.name === PLAYER && x.path.length > 0)
-            ? "menu-item"
-            : "menu-item primary",
-          title: "Play from the beginning",
-        },
-      ),
-      h(
-        "button",
-        {
-          class: "menu-item",
-          disabled: !i.saves.length,
-          onClick: () => openLoad(src, nav),
-        },
-        "Load",
-      ),
-      src.edit
-        ? action(
-            "Play & edit",
-            async () => nav.go({ to: "play", play: await authorPlay(src), edit: true }),
-            {
-              class: "menu-item",
-              title: "Build the story: play with the editing tools",
-            },
-          )
-        : null,
-      src.edit
-        ? h("button", { class: "menu-item", onClick: () => nav.go({ to: "setup" }) }, "Setup")
-        : null,
-      src.edit
-        ? h(
-            "button",
-            { class: "menu-item", onClick: () => openExport(src, i.title, "story") },
-            "Export",
-          )
-        : null,
-      src.edit
-        ? h(
-            "button",
-            {
-              class: "menu-item",
-              title: "Start over in a new story with this one's setup (this one stays)",
-              onClick: () => openNewFromSetup(src, nav, i.title, "story"),
-            },
-            "New story from this setup",
-          )
-        : null,
-      src.kind === "server"
-        ? h(
-            "button",
-            {
-              class: "menu-item",
-              title: "Back to your list (this one stays open)",
-              onClick: () => nav.go({ to: "title" }),
-            },
-            "All stories and movies",
-          )
-        : null,
-      src.edit ? finishedToggle(src.edit, i, "story") : null,
-      h("button", { class: "menu-item", onClick: () => void nav.lock() }, "Lock"),
-      src.edit
-        ? h(
-            "button",
-            {
-              class: "menu-item danger",
-              onClick: () => openDelete(src, nav, i.title, "story"),
-            },
-            "Delete story",
-          )
-        : null,
-    ),
+    h("div", { class: "menu" }, entries(src, nav, i, "story")),
     src.edit ? storyKeep(src.edit, () => src.info()) : null,
   );
 }
@@ -233,6 +113,11 @@ const WORDS: Record<Kind, { copied: string; gone: string }> = {
       "A fresh station with this one's vibe, its recording and its settings. No songs come along, and this station stays as it is.",
     gone: "every song in its library",
   },
+  chat: {
+    copied:
+      "A fresh chat scenario with this one's setup: the situation, who you are, everyone with their pictures and voices, and the settings. No chats come along, and this scenario stays as it is.",
+    gone: "every chat, picture and video",
+  },
 };
 
 /**
@@ -260,7 +145,7 @@ export function openNewFromSetup(src: Source, nav: Nav, title: string, kind: Kin
         onInput: (e: Event) => s.set((e.target as HTMLInputElement).value),
       }),
     );
-  modal(`New ${kind} from this setup`, (close) =>
+  modal(`New ${kind === "chat" ? "chat scenario" : kind} from this setup`, (close) =>
     h(
       "form",
       { class: "form", onSubmit: (e: Event) => e.preventDefault() },
@@ -336,7 +221,9 @@ export function openDelete(src: Source, nav: Nav, title: string, kind: Kind) {
               ? "Movie deleted."
               : kind === "radio"
                 ? "Station deleted."
-                : "Story deleted.",
+                : kind === "chat"
+                  ? "Chat scenario deleted."
+                  : "Story deleted.",
           );
           await nav.lock();
         },
@@ -347,18 +234,17 @@ export function openDelete(src: Source, nav: Nav, title: string, kind: Kind) {
 }
 
 /** Saves list for the home screen: loading one continues its playthrough. */
-function openLoad(src: Source, nav: Nav) {
+export function openLoad(src: Source, nav: Nav) {
   modal(
     "Load",
     (close) =>
       slotGrid(src, "load", async (_slot, s) => {
         if (!s) return;
-        // Played on from the save, in a fresh player playthrough; with the editing tools
-        // when the story can be edited (else Load lost Edit: Play & edit, then Load).
+        // Played on from the save, in a fresh player playthrough.
         const play = await freshPlay(src);
         await src.load(s.id, play);
         close();
-        nav.go({ to: "play", play, edit: !!src.edit });
+        nav.go({ to: "play", play });
       }),
     "wide",
   );

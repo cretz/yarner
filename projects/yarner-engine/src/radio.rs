@@ -382,9 +382,16 @@ pub struct RadioView {
 /// Songs failed in a row before the station stops writing new ones.
 pub const FAILING_RUN: usize = 3;
 
-/// The station's newest [`FAILING_RUN`] songs all failed for good: the newest one's error.
+/// The station's newest [`FAILING_RUN`] songs all failed for good, or the newest was
+/// refused (as the next would be): the newest one's error.
 pub fn failing(g: &Graph) -> Option<String> {
     use crate::model::MediaStatus;
+    if let Some(m) = g.songs.last().and_then(|s| g.media.get(&s.media))
+        && m.status == MediaStatus::Failed
+        && let Some(why) = m.error.as_ref().filter(|e| e.starts_with("refused: "))
+    {
+        return Some(why.clone());
+    }
     if g.songs.len() < FAILING_RUN {
         return None;
     }

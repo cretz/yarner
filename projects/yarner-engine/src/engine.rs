@@ -26,9 +26,10 @@ use crate::backend::{
     Message, ModelCaps, MusicRequest, Priority, QueueEntry, SessionRef, TextRequest, VideoRequest,
 };
 use crate::context::{self, Limits};
-use crate::contract::{self, BeatOut, MediaOut, NextOut};
+use crate::contract::{self, BeatOut, MediaOut};
 use crate::model::*;
 use crate::plays::{Play, PlayRecord, Plays, Save};
+use crate::script::{self, Spot};
 use crate::shot;
 use crate::view::{self, BeatView, MapView, PlayView};
 
@@ -39,10 +40,15 @@ macro_rules! diag {
     ($($t:tt)*) => { tracing::info!(target: "yarner_diag", $($t)*) };
 }
 
+mod chat;
+pub use chat::Sending;
+
 /// An error's class, for telemetry (its message may quote the story).
 fn error_class(msg: &str) -> &'static str {
     let m = msg.to_ascii_lowercase();
-    if m.contains("cancel") {
+    if m.starts_with("refused: ") {
+        "refused"
+    } else if m.contains("cancel") {
         "cancelled"
     } else if m.contains("memory") || m.contains("oom") {
         "out_of_memory"
@@ -77,6 +83,7 @@ fn key_kind(k: &TaskKey) -> &'static str {
         TaskKey::Rerun { .. } => "rerun",
         TaskKey::Media { .. } => "media",
         TaskKey::Dj { .. } => "dj",
+        TaskKey::Chat { .. } => "chat",
     }
 }
 
@@ -108,8 +115,6 @@ pub struct Config {
     pub sessions: bool,
     /// Beats per chat segment (1 = every beat gets a fresh full-context prompt).
     pub segment: usize,
-    /// Before each scene, a turn that writes (or rewrites) the bigger story it's part of.
-    pub arc: bool,
     pub retries: usize,
     /// Compact the graph log after this many appended records.
     pub compact_after: usize,
@@ -135,7 +140,6 @@ impl Default for Config {
             tool_rounds: 2,
             sessions: true,
             segment: 24,
-            arc: true,
             retries: 2,
             compact_after: 5000,
             read_chars_per_sec: 20.0,
@@ -198,6 +202,15 @@ pub enum Event {
     },
     /// Setup (prompts, objects, settings) changed.
     Setup,
+    /// A chat changed.
+    Chat {
+        chat: String,
+    },
+    /// A chat's reply being written, as much as has come.
+    ChatDraft {
+        chat: String,
+        says: Vec<crate::chat::SayView>,
+    },
     /// A beat being written has more lines (`from` is "" for the opening beat).
     Draft {
         from: BeatId,
@@ -246,6 +259,12 @@ enum TaskKey {
     Dj {
         request: Option<String>,
         n: u32,
+    },
+    /// Something written for a chat, for its `ask`-th asking.
+    Chat {
+        chat: String,
+        what: chat::Work,
+        ask: u64,
     },
 }
 
@@ -331,8 +350,8 @@ struct State {
     drafts: HashMap<(BeatId, usize), Vec<Line>>,
     /// Recent text generations, newest last (bounded), for tuning and the admin view.
     text_stats: std::collections::VecDeque<TextStat>,
-    /// Work that failed: how many times in a row, and not to retry before when.
-    failures: HashMap<TaskKey, (u32, std::time::Instant)>,
+    /// Work that failed: how many times in a row, not to retry before when, and why.
+    failures: HashMap<TaskKey, (u32, std::time::Instant, String)>,
     /// What the backend's models can do (fetched once it answers).
     models: Vec<crate::backend::ModelCaps>,
     /// Characters of each beat reply streamed so far, by the exit it's for.
@@ -343,6 +362,14 @@ struct State {
     /// Wanted but not sent yet (waiting for a free slot), most urgent first, from the
     /// last tick: shown in the queue as lined up.
     lined: Vec<(TaskKey, JobKind, Priority)>,
+    /// Chats' replies as they come in (by chat), and what the backend still has read of
+    /// each chat (by turn).
+    chat_drafts: HashMap<String, String>,
+    chat_nodes: HashMap<String, chat::Node>,
+    /// Chats being typed in, and on how many screens.
+    typing: HashMap<String, usize>,
+    /// When the last picture or video sent in a chat was made.
+    chat_sent_made: HashMap<String, u64>,
 }
 
 /// Can jobs of this kind pause (with the story's model for it)? Then a waiting reader's
@@ -488,6 +515,10 @@ impl Engine {
                 written: HashMap::new(),
                 reply_chars: 900.0,
                 lined: Vec::new(),
+                chat_drafts: HashMap::new(),
+                chat_nodes: HashMap::new(),
+                typing: HashMap::new(),
+                chat_sent_made: HashMap::new(),
             }),
             events,
             wake: wake.clone(),
@@ -1597,6 +1628,7 @@ impl Engine {
                 .map(|p| p.trim().to_string())
                 .filter(|p| !p.is_empty()),
         });
+        made.without = false;
         made.redo_failed = None;
         let id = m.id.clone();
         // A fresh try: no backoff left from failing before.
@@ -1616,6 +1648,113 @@ impl Engine {
             ..m
         }))?;
         self.emit(Event::Media { media: id });
+        self.wake();
+        Ok(())
+    }
+
+    /// What failed and isn't dealt with: given up on (nothing more is made till the author
+    /// says what to do), then what's tried again by itself.
+    pub fn problems(&self) -> Vec<view::Problem> {
+        let st = self.st();
+        let g = &st.graph;
+        let what = |m: &Media| match m.kind {
+            MediaKind::Image => "picture",
+            MediaKind::Video => "video",
+            MediaKind::Music => "song",
+            MediaKind::Audio
+                if m.audio
+                    .as_ref()
+                    .is_some_and(|a| a.role == crate::model::AudioRole::Sound) =>
+            {
+                "sound"
+            }
+            MediaKind::Audio => "voice",
+        };
+        let about = |m: &Media, why: &str, stopped| view::Problem {
+            what: what(m).into(),
+            media: Some(m.id.clone()),
+            beat: m.beat.clone(),
+            caption: m.caption.clone(),
+            why: why.strip_prefix("refused: ").unwrap_or(why).into(),
+            stopped,
+        };
+        // (A station goes on past a song or two that failed.)
+        let stops = g.stopped() || crate::radio::failing(g).is_some();
+        let mut out: Vec<view::Problem> = if stops {
+            g.given_up()
+                .into_iter()
+                .map(|m| about(m, m.error.as_deref().unwrap_or("it failed"), true))
+                .collect()
+        } else {
+            vec![]
+        };
+        let mut again: Vec<_> = st
+            .failures
+            .iter()
+            .filter(|(_, f)| !f.2.is_empty())
+            .collect();
+        again.sort_by_key(|(_, f)| std::cmp::Reverse(f.0));
+        let mut wrote = false;
+        for (k, f) in again {
+            match k {
+                TaskKey::Media { media } => {
+                    if let Some(m) = g.media.get(media)
+                        && m.status == MediaStatus::Requested
+                    {
+                        out.push(about(m, &f.2, false));
+                    }
+                }
+                // One line for the writing: every place it's tried fails the same way.
+                _ if !wrote => {
+                    wrote = true;
+                    out.push(view::Problem {
+                        what: "writing".into(),
+                        media: None,
+                        beat: None,
+                        caption: String::new(),
+                        why: f.2.strip_prefix("refused: ").unwrap_or(&f.2).into(),
+                        stopped: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Everything that failed is tried again now, with the settings as they are now.
+    pub fn retry_failed(&self) -> Result<()> {
+        let _one = self.inner.edits.lock().expect("edits");
+        self.st().failures.clear();
+        let failed: Vec<Media> = self.st().graph.given_up().into_iter().cloned().collect();
+        for m in failed {
+            let id = m.id.clone();
+            let mut made = m.made.clone();
+            // (The author's own prompt for it, if it had one.)
+            made.redo.get_or_insert_default();
+            self.write(Record::Media(Media {
+                status: MediaStatus::Requested,
+                error: None,
+                made,
+                ..m
+            }))?;
+            self.emit(Event::Media { media: id });
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// The author goes on without what failed (it can still be made again, screen by
+    /// screen).
+    pub fn go_without_failed(&self) -> Result<()> {
+        let _one = self.inner.edits.lock().expect("edits");
+        let failed: Vec<Media> = self.st().graph.given_up().into_iter().cloned().collect();
+        for mut m in failed {
+            let id = m.id.clone();
+            m.made.without = true;
+            self.write(Record::Media(m))?;
+            self.emit(Event::Media { media: id });
+        }
         self.wake();
         Ok(())
     }
@@ -1757,6 +1896,7 @@ impl Engine {
             // A way of its own that meets the others again, like any pick.
             lasting: None,
             way: None,
+            leaves: None,
         });
         let exit = choices.len() - 1;
         let label = choices[exit].label.clone();
@@ -3255,6 +3395,9 @@ fn schedule_all(st: &State, cfg: &Config) -> Vec<Want> {
     if st.graph.kind() == Kind::Radio {
         return radio_wants(st);
     }
+    if st.graph.kind() == Kind::Chat {
+        return chat::wants(st);
+    }
     let mut near = schedule_near(st, cfg);
     // Pictures and videos being made again: asked for by the author, wherever the reader
     // is now (they play on meanwhile: the take on screen stays till the new one's made).
@@ -3697,7 +3840,11 @@ async fn scheduler(weak: Weak<Inner>, wake: Arc<Notify>) {
 /// (play id and what's missing). Nothing counts while the GPU is given back, or while a
 /// movie waits on the author for someone's picture.
 fn stalls(st: &State) -> Vec<String> {
-    if st.paused || st.held || !crate::movie::unpictured(&st.graph, &[]).is_empty() {
+    if st.paused
+        || st.held
+        || st.graph.stopped()
+        || !crate::movie::unpictured(&st.graph, &[]).is_empty()
+    {
         return vec![];
     }
     let g = &st.graph;
@@ -3739,6 +3886,9 @@ fn stalls(st: &State) -> Vec<String> {
         keys
     };
     let mut out = Vec::new();
+    if g.kind() == Kind::Chat {
+        return chat::stalls(st);
+    }
     // A station: a waiting listener is owed a song being written or made.
     if g.kind() == Kind::Radio {
         let busy = st
@@ -3936,10 +4086,26 @@ async fn tick(engine: &Engine) {
                 && !st
                     .failures
                     .get(&w.key)
-                    .is_some_and(|(_, until)| now < *until)
+                    .is_some_and(|(_, until, _)| now < *until)
         });
+        // Something failed for good: nothing more is made ahead until the author says what
+        // to do, only what they've asked for by hand.
+        let stopped = st.graph.stopped();
         for w in wants {
             if st.tasks.contains_key(&w.key) {
+                continue;
+            }
+            if stopped
+                && match &w.key {
+                    TaskKey::Gen { .. } => true,
+                    TaskKey::Media { media } => st
+                        .graph
+                        .media
+                        .get(media)
+                        .is_some_and(|m| m.made.redo.is_none()),
+                    _ => false,
+                }
+            {
                 continue;
             }
             if now_needed && w.kind != JobKind::Text && w.priority < prio::MEDIA_NOW {
@@ -3951,7 +4117,7 @@ async fn tick(engine: &Engine) {
             if st
                 .failures
                 .get(&w.key)
-                .is_some_and(|(_, until)| std::time::Instant::now() < *until)
+                .is_some_and(|(_, until, _)| std::time::Instant::now() < *until)
             {
                 continue;
             }
@@ -4022,6 +4188,9 @@ async fn tick(engine: &Engine) {
                                     || g.beats.get(from).is_none_or(|b| b.epoch != *epoch))
                     }
                     TaskKey::Rerun { beat } => g.finished || !live.contains(beat),
+                    // An asking the reader has moved on from.
+                    TaskKey::Chat { .. } => true,
+                    TaskKey::Media { media } if g.kind() == Kind::Chat => chat::unwanted(g, media),
                     TaskKey::Media { media } => g.media.get(media).is_some_and(|m| {
                         m.beat.as_ref().is_some_and(|b| !live.contains(b))
                             || waits_for_before(&st, m)
@@ -4161,6 +4330,7 @@ async fn tick(engine: &Engine) {
             let result = match &w.key {
                 TaskKey::Media { media } => run_media(&e, &key, media).await,
                 TaskKey::Dj { request, .. } => run_dj(&e, &key, request.clone()).await,
+                TaskKey::Chat { chat, what, ask } => chat::run(&e, &key, chat, *what, *ask).await,
                 _ => run_gen(&e, &key, w.path).await,
             };
             // What the GPU did, so any wait can be explained (no content).
@@ -4210,12 +4380,14 @@ async fn tick(engine: &Engine) {
                 Err(msg) => {
                     let n = {
                         let mut st = e.st();
-                        let f = st
-                            .failures
-                            .entry(key.clone())
-                            .or_insert((0, std::time::Instant::now()));
+                        let f = st.failures.entry(key.clone()).or_insert((
+                            0,
+                            std::time::Instant::now(),
+                            String::new(),
+                        ));
                         f.0 += 1;
                         f.1 = std::time::Instant::now() + backoff(f.0);
+                        f.2 = msg.clone();
                         f.0
                     };
                     // Only the kind of error: its text can quote the story.
@@ -4363,8 +4535,10 @@ struct ChatMeta {
     reply: String,
     sys: u64,
     seg_start: bool,
-    /// The bigger story written before it (a scene's opening).
-    arc: Option<(String, (String, String))>,
+    /// What was written before it (its notes and script), and the turn that did.
+    written: Option<(script::Written, (String, String))>,
+    /// Its moment of the script (none: a movie's clip).
+    spot: Option<Spot>,
 }
 
 /// Beats whose session state the backend likely still keeps (it evicts the least
@@ -4419,20 +4593,16 @@ async fn run_gen(e: &Engine, key: &TaskKey, parent: Path) -> std::result::Result
         }
     }
     let cfg = &e.inner.cfg;
-    let (chat, (model, think), used, allow) = {
+    let (chat, (model, think), used, due, kept) = {
         let st = e.st();
         let res = Resolver::new(&st.graph, &parent, target.as_deref());
-        let mut chat = context::chat(
+        let chat = context::chat(
             &st.graph,
             &parent,
             target.as_deref(),
             &Limits::default(),
             cfg.segment,
         );
-        if let Some(n) = st.notes.get(key) {
-            chat.user
-                .push_str(&format!("Direction for this beat (from the author): {n}\n"));
-        }
         (
             chat,
             {
@@ -4441,75 +4611,253 @@ async fn run_gen(e: &Engine, key: &TaskKey, parent: Path) -> std::result::Result
             },
             res.used(),
             {
-                // Only what the generator can make.
-                let s = res.settings();
-                let mut a = context::allow(&st.graph, &parent, &Limits::default());
-                if !can_run(&st.models, &s.story.sound_model) {
-                    a.sounds = false;
+                let due = script::due(&st.graph, &parent);
+                // A new version with a direction, or a direction for the next beat: the
+                // scene goes another way from there.
+                let told = matches!(key, TaskKey::Fork { .. }) && st.notes.contains_key(key)
+                    || context::next_direction(&st.graph, &parent).is_some();
+                match script::spot(&st.graph, &parent) {
+                    Some(s)
+                        if due.is_none()
+                            && told
+                            && s.at.len() == 1
+                            && s.script.way_of.is_none() =>
+                    {
+                        Some(script::Due::Rest)
+                    }
+                    _ => due,
                 }
-                if !can_run(&st.models, &s.voice_design_model)
-                    && !can_run(&st.models, &s.voice_model)
-                {
-                    a.deliveries = None;
-                }
-                // What the beat may do, content-free.
-                diag!(
-                    event = "offer",
-                    depth = parent.len() + 1,
-                    choices = a.choices,
-                    must_choose = a.must_choose,
-                    scene_start = a.scene_start,
-                    end_scene = a.end_scene,
-                    back = a.back,
-                    depends = a.depends.len(),
-                    // The story allows video (an author's setting, not content).
-                    video = s.story.video,
-                );
-                a
             },
+            // Redone with more written after it: what follows was written for the script
+            // as it stands.
+            target
+                .as_ref()
+                .and_then(|t| st.graph.beats.get(t))
+                .filter(|b| (0..b.next.exits()).any(|x| !st.graph.versions(&b.id, x).is_empty()))
+                .cloned(),
         )
     };
-    // Where a scene opens, the storyteller first looks at the whole story: what is really
-    // going on and where it's heading, after all that has happened (with only the last beats
-    // and the state sheet to go on, stories wandered: 2026-12-03).
+    // Before a scene is played the storyteller looks at the whole story and writes the scene
+    // out, moment by moment; also a way of the reader's own, and the rest of a scene the
+    // author has redirected. (Asked beat by beat where the story goes, it never closed a
+    // scene and every way out of a choice was one beat: 2026-12-25 alpha.)
     let mut chat = chat;
     let seg_start = chat.seg_start();
-    let mut arc_node = None;
-    let arc = if cfg.arc && context::arc_due(&e.st().graph, &parent) {
-        let ask = {
-            let st = e.st();
+    let mut script_node = None;
+    let mut written = None;
+    let (spot, scene) = if let Some(old) = &kept {
+        let st = e.st();
+        let path = [
+            &parent[..],
+            &[Hop {
+                beat: old.id.clone(),
+                exit: None,
+            }],
+        ]
+        .concat();
+        let spot = match script::script_at(&st.graph, &path, &old.id) {
+            Some(s) if !old.moment.is_empty() => Spot {
+                script: s.clone(),
+                at: old.moment.clone(),
+            },
+            // From before scripts: as it was.
+            _ => Spot::of(
+                old.lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+        };
+        if due.is_some() {
+            if let Some(a) = context::arc_at(&st.graph, &path) {
+                chat.user.push_str(&context::arc_section(a));
+            }
+            chat.user.push_str(&context::ask_beat(
+                &st.graph,
+                &parent,
+                target.as_deref(),
+                &spot,
+                old.scene.as_ref(),
+            ));
+        }
+        (spot, old.scene.clone())
+    } else if let Some(due) = &due {
+        let asking = |st: &State, chat: &context::Chat, mut user: String| {
+            let next = context::next_direction(&st.graph, &parent);
+            for d in next
+                .into_iter()
+                .chain(st.notes.get(key).map(String::as_str))
+            {
+                user.push_str(&format!(
+                    "The author's direction for what comes next: {d}\n"
+                ));
+            }
             context::Chat {
                 system: chat.system.clone(),
                 sys: chat.sys,
                 history: chat.history.clone(),
-                user: context::arc_turn(&st.graph, &parent, &chat.user),
+                user,
             }
         };
-        let (a, said, node) = movie_turn(
+        // The whole story to its end first, scene by scene, when there's no outline yet or
+        // the author wants something new (written scene by scene without one, it had nowhere
+        // to get to and stalled: 2026-12-26 alpha).
+        let (bounds, outlining) = {
+            let st = e.st();
+            let bounds = script::bounds(&st.graph, &parent);
+            let ask = (!matches!(due, script::Due::Way(_))
+                && script::outline_due(&st.graph, &parent))
+            .then(|| {
+                asking(
+                    &st,
+                    &chat,
+                    context::outline_turn(&st.graph, &parent, &bounds, &chat.user),
+                )
+            });
+            (bounds, ask)
+        };
+        let mut drafted = None;
+        let mut carry = Carry::Beat;
+        if let Some(ask) = outlining {
+            let (d, said, node) = movie_turn(
+                e,
+                key,
+                &ask,
+                &model,
+                false,
+                None,
+                4500,
+                Carry::Beat,
+                &|r: &str, last| {
+                    script::parse_outline(r, last).map_err(|x| ("outline".to_string(), x))
+                },
+            )
+            .await?;
+            diag!(
+                event = "outline",
+                depth = parent.len() + 1,
+                words = d.outline.split_whitespace().count(),
+            );
+            drafted = Some(d);
+            // The scene is written on from there (all of it read again took about as long
+            // as a screen).
+            chat.history.push((String::new(), ask.user, said));
+            carry = Carry::Turn(node);
+        }
+        // `whole`: as kept with the beat, for a conversation put together again later,
+        // which doesn't have the outline's turn.
+        let (ask, whole) = {
+            let st = e.st();
+            let turn = |then: bool| {
+                asking(
+                    &st,
+                    &chat,
+                    context::script_turn(
+                        &st.graph,
+                        &parent,
+                        due,
+                        &bounds,
+                        drafted.as_ref(),
+                        (!then).then_some(chat.user.as_str()),
+                    ),
+                )
+            };
+            (turn(drafted.is_some()), turn(false).user)
+        };
+        // (Room for the outline too, should it be written again.)
+        let (mut w, said, node) = movie_turn(
             e,
             key,
             &ask,
             &model,
             false,
-            Some(context::arc_schema()),
-            1800,
-            true,
-            &|r: &str, _| context::parse_arc(r).map_err(|x| ("arc".to_string(), x)),
+            None,
+            if drafted.is_some() { 4500 } else { 6500 },
+            carry,
+            &|r: &str, last| {
+                script::parse(r, due, &bounds, last)
+                    .map_err(|x| (format!("script:{}", script::refusal(&x)), x))
+            },
         )
         .await?;
-        diag!(event = "arc", words = a.split_whitespace().count());
-        // The beat goes on from there: all it needs is just above.
-        chat.user = context::after_arc(&e.st().graph, &parent, target.as_deref());
-        if let Some(n) = e.st().notes.get(key) {
-            chat.user
-                .push_str(&format!("Direction for this beat (from the author): {n}\n"));
+        if let Some(d) = drafted {
+            w.notes = w.notes.or(d.notes);
+            w.outline = w.outline.or(Some(d.outline));
         }
-        arc_node = node;
+        let s = &w.script;
+        let count = |k: script::When, v: &mut dyn Iterator<Item = script::When>| {
+            v.filter(|w| *w == k).count()
+        };
+        // Its shape, never its words.
+        diag!(
+            event = "script",
+            due = match due {
+                script::Due::Scene => "scene",
+                script::Due::Way(_) => "way",
+                script::Due::Rest => "rest",
+            },
+            moments = s.moments.len(),
+            shape = %script::shape(&s.moments),
+            asked_now = count(script::When::Now, &mut s.asked.iter().map(|a| a.when)),
+            asked_later = count(script::When::Later, &mut s.asked.iter().map(|a| a.when)),
+            asked_done = count(script::When::Done, &mut s.asked.iter().map(|a| a.when)),
+            picks = bounds.picks.len(),
+            picks_now = count(script::When::Now, &mut s.picks.iter().map(|p| p.when)),
+            picks_later = count(script::When::Later, &mut s.picks.iter().map(|p| p.when)),
+            may_end = bounds.may_end,
+            outlined = w.outline.is_some(),
+            last = s.last,
+        );
+        let spot = Spot {
+            script: w.script.clone(),
+            at: vec![0],
+        };
+        // The beat goes on from there: all it needs is just above.
+        chat.user = context::after_script(
+            &e.st().graph,
+            &parent,
+            target.as_deref(),
+            &spot,
+            w.scene.as_ref(),
+        );
+        script_node = node;
         chat.history
             .push((String::new(), ask.user.clone(), said.clone()));
-        Some((a, (ask.user, said)))
+        let scene = w.scene.clone();
+        written = Some((w, (whole, said)));
+        (spot, scene)
     } else {
-        None
+        let spot = script::spot(&e.st().graph, &parent).ok_or("the scene's script is gone")?;
+        (spot, None)
+    };
+    if let Some(n) = e.st().notes.get(key) {
+        chat.user
+            .push_str(&format!("Direction for this beat (from the author): {n}\n"));
+    }
+    let allow = {
+        // Only what the generator can make.
+        let st = e.st();
+        let s = Resolver::new(&st.graph, &parent, target.as_deref()).settings();
+        let mut a = context::allow(&st.graph, &parent, scene.is_some());
+        if !can_run(&st.models, &s.story.sound_model) {
+            a.sounds = false;
+        }
+        if !can_run(&st.models, &s.voice_design_model) && !can_run(&st.models, &s.voice_model) {
+            a.deliveries = None;
+        }
+        // What the beat is and may do, content-free.
+        diag!(
+            event = "offer",
+            depth = parent.len() + 1,
+            moment = ?spot.at,
+            scene_start = scene.is_some(),
+            reuse = a.reuse.as_ref().map_or(0, Vec::len),
+            must_show = a.must_show,
+            // The story allows video (an author's setting, not content).
+            video = s.story.video,
+        );
+        a
     };
     let full = chat.messages();
     // With a session, continue from the previous beat's node and send only the new turn.
@@ -4518,7 +4866,7 @@ async fn run_gen(e: &Engine, key: &TaskKey, parent: Path) -> std::result::Result
         let Some(s) = session else {
             return (None, full.clone());
         };
-        let node = arc_node.clone().or_else(|| {
+        let node = script_node.clone().or_else(|| {
             chat.history
                 .last()
                 .and_then(|(b, _, _)| e.st().nodes.get(b).cloned())
@@ -4754,14 +5102,14 @@ async fn run_gen(e: &Engine, key: &TaskKey, parent: Path) -> std::result::Result
         contract::lift_speakers(&mut out.lines, &known);
         contract::tidy_lines(&mut out.lines, &known);
     }
-    if !allow.choices && matches!(out.next, NextOut::Choices(_)) {
-        out.next = NextOut::Continue;
-    }
     if !allow.new_media && matches!(out.media, MediaOut::Image { .. } | MediaOut::Video { .. }) {
         out.media = MediaOut::Keep;
     }
-    if !allow.end && matches!(out.next, NextOut::End) {
-        out.next = NextOut::Continue;
+    // A picture whose moment has passed isn't shown again.
+    if let MediaOut::Reuse(m) = &out.media
+        && allow.reuse.as_ref().is_some_and(|r| !r.contains(m))
+    {
+        out.media = MediaOut::Keep;
     }
     if allow.must_show
         && matches!(out.media, MediaOut::Keep)
@@ -4770,13 +5118,7 @@ async fn run_gen(e: &Engine, key: &TaskKey, parent: Path) -> std::result::Result
     {
         out.media = MediaOut::Reuse(m.clone());
     }
-    // A backend that ignored the schema: the scene still opens here (it ends somewhere).
-    if allow.scene_start && out.scene.is_none() {
-        out.scene = Some(ScenePlan {
-            title: "Scene".into(),
-            ..ScenePlan::default()
-        });
-    }
+    out.scene = scene;
     if allow.must_show && allow.new_media && matches!(out.media, MediaOut::Keep) {
         // A backend that ignored the schema: paint the scene from what the beat says.
         let text: Vec<&str> = out.lines.iter().map(|l| l.text.as_str()).collect();
@@ -4846,6 +5188,7 @@ async fn run_gen(e: &Engine, key: &TaskKey, parent: Path) -> std::result::Result
                 objects: objects.as_slice(),
                 refs: refs.as_slice(),
                 lines: &lines,
+                state: &out.state,
                 seconds,
             };
             match shot_step(e, key, ctx).await {
@@ -4893,7 +5236,8 @@ async fn run_gen(e: &Engine, key: &TaskKey, parent: Path) -> std::result::Result
         turn: chat.user.clone(),
         reply,
         sys: chat.sys,
-        arc,
+        written,
+        spot: Some(spot),
     };
     let reply_len = meta.reply.len() as f64;
     let id = commit_beat(e, key, &parent, out, used, meta, node, detailed, None)
@@ -5014,7 +5358,7 @@ async fn run_clip(
         Some(crate::movie::schema(&callow)),
         // Shots written out in full (~500 words) and their JSON.
         4000,
-        true,
+        Carry::Beat,
         &move |r: &str, last: bool| {
             let c = crate::movie::parse(r).map_err(|x| ("form".to_string(), x))?;
             match crate::movie::check(&c, &ca) {
@@ -5133,11 +5477,7 @@ async fn run_clip(
             ..ScenePlan::default()
         }),
         state: Default::default(),
-        next: if last {
-            NextOut::End
-        } else {
-            NextOut::Continue
-        },
+        next: if last { Next::End } else { Next::Continue },
         sounds: vec![],
     };
     let clip = Clip {
@@ -5153,11 +5493,73 @@ async fn run_clip(
         turn: chat.user.clone(),
         reply,
         sys: chat.sys,
-        arc: None,
+        written: None,
+        spot: None,
     };
     commit_beat(e, key, &parent, beat, used, meta, node, true, Some(clip))
         .map_err(|x| x.to_string())?;
     Ok(())
+}
+
+/// A film's script from `chat` (gone over once more by its writer, with `review`), and the
+/// clips it's laid out in.
+#[allow(clippy::too_many_arguments)]
+async fn write_script(
+    e: &Engine,
+    key: &TaskKey,
+    parent: &[Hop],
+    target: Option<&str>,
+    chat: &crate::context::Chat,
+    pa: &crate::movie::PlanAllow,
+    model: &str,
+    review: bool,
+) -> std::result::Result<(crate::movie::FilmPlan, String), String> {
+    // The story first, as a script in prose; then its clips are laid out from it (that turn
+    // only arranges what's written, so it needs no reasoning of its own).
+    let room = 1500 + (pa.longest * 12.0) as u32;
+    let read =
+        |r: &str, _: bool| crate::movie::parse_script(r).map_err(|x| ("script".to_string(), x));
+    let (mut script, said, _) =
+        movie_turn(e, key, chat, model, false, None, room, Carry::Fresh, &read).await?;
+    if review {
+        let edit = crate::movie::edit_chat(chat, &said, pa);
+        (script, _, _) =
+            movie_turn(e, key, &edit, model, false, None, room, Carry::Fresh, &read).await?;
+    }
+    diag!(
+        event = "scripted",
+        words = script.split_whitespace().count()
+    );
+    // Room for every clip (~500 tokens each with its moments, at two thirds of the
+    // longest).
+    let clips = (pa.longest / (pa.max_secs * 0.66).max(crate::movie::CLIP_MIN)).ceil();
+    let max_tokens = (4000.0 + clips * 500.0).min(40000.0);
+    let check = pa.clone();
+    let chat = crate::movie::plan_chat(&e.st().graph, parent, target, pa, &script);
+    let written = script.clone();
+    let lines = crate::movie::spoken(&script);
+    let (plan, _, _) = movie_turn(
+        e,
+        key,
+        &chat,
+        model,
+        false,
+        Some(crate::movie::plan_schema(pa, lines.len())),
+        max_tokens as u32,
+        Carry::Fresh,
+        &move |r: &str, last: bool| {
+            let mut p = crate::movie::parse_plan(r, &lines).map_err(|x| ("form".to_string(), x))?;
+            crate::movie::settle_plan(&mut p, &check);
+            let found = crate::movie::check_plan(&p, &check)
+                .or_else(|| crate::movie::lost_lines(&p, &written));
+            match found {
+                Some(f) if !last => Err((f.kinds.join("+"), f.text)),
+                _ => Ok(p),
+            }
+        },
+    )
+    .await?;
+    Ok((plan, script))
 }
 
 /// A movie's plan: the whole film, or the rest of it after `parent`.
@@ -5179,76 +5581,32 @@ async fn write_plan(
         )
     };
     diag!(event = "plan", depth = parent.len() + 1, review = review);
-    // Room for every clip (~500 tokens each with its moments, at two thirds of the
-    // longest).
-    let clips = (pa.longest / (pa.max_secs * 0.66).max(crate::movie::CLIP_MIN)).ceil();
-    let max_tokens = (4000.0 + clips * 500.0).min(40000.0);
-    let check = pa.clone();
     let planning = |on: bool| {
         if let Some(t) = e.st().tasks.get_mut(key) {
             t.planning = on;
         }
     };
     planning(true);
-    // The story first, as a script in prose; then its clips are laid out from it (that turn
-    // only arranges what's written, so it needs no reasoning of its own).
-    let script = async {
-        let room = 1500 + (pa.longest * 12.0) as u32;
-        let read =
-            |r: &str, _: bool| crate::movie::parse_script(r).map_err(|x| ("script".to_string(), x));
-        let (draft, said, _) =
-            movie_turn(e, key, &chat, model, false, None, room, false, &read).await?;
-        if !review {
-            return Ok(draft);
+    let written = write_script(e, key, parent, target, &chat, &pa, model, review).await;
+    let (mut plan, mut script) = match written {
+        Ok(x) => x,
+        Err(x) => {
+            planning(false);
+            return Err(x);
         }
-        let edit = crate::movie::edit_chat(&chat, &said);
-        let (script, _, _) =
-            movie_turn(e, key, &edit, model, false, None, room, false, &read).await?;
-        Ok::<String, String>(script)
+    };
+    // Shorter than the author wants: there isn't enough story in the script (laying it out
+    // can't add any). Written again, told how long it runs, for as long as that helps.
+    while crate::movie::short_of(&plan, &pa).is_some() {
+        let secs = plan.secs();
+        diag!(event = "short", secs = secs.round() as u32);
+        let more = crate::movie::longer_chat(&chat, &script, secs, &pa);
+        match write_script(e, key, parent, target, &more, &pa, model, false).await {
+            Ok((p, s)) if p.secs() > secs => (plan, script) = (p, s),
+            // No better: what there is.
+            _ => break,
+        }
     }
-    .await;
-    let script = match script {
-        Ok(s) => s,
-        Err(x) => {
-            planning(false);
-            return Err(x);
-        }
-    };
-    diag!(
-        event = "scripted",
-        words = script.split_whitespace().count()
-    );
-    let chat = crate::movie::plan_chat(&e.st().graph, parent, target, &pa, &script);
-    let written = script.clone();
-    let lines = crate::movie::spoken(&script);
-    let turn = movie_turn(
-        e,
-        key,
-        &chat,
-        model,
-        false,
-        Some(crate::movie::plan_schema(&pa, lines.len())),
-        max_tokens as u32,
-        false,
-        &move |r: &str, last: bool| {
-            let mut p = crate::movie::parse_plan(r, &lines).map_err(|x| ("form".to_string(), x))?;
-            crate::movie::settle_plan(&mut p, &check);
-            let found = crate::movie::check_plan(&p, &check)
-                .or_else(|| crate::movie::lost_lines(&p, &written));
-            match found {
-                Some(f) if !last => Err((f.kinds.join("+"), f.text)),
-                _ => Ok(p),
-            }
-        },
-    )
-    .await;
-    let mut plan = match turn {
-        Ok((p, _, _)) => p,
-        Err(x) => {
-            planning(false);
-            return Err(x);
-        }
-    };
     let missing = crate::movie::uncast(&plan);
     if !missing.is_empty() {
         diag!(event = "uncast", missing = missing.len());
@@ -5261,7 +5619,7 @@ async fn write_plan(
             false,
             Some(crate::movie::cast_schema(&missing)),
             300 + 300 * missing.len() as u32,
-            false,
+            Carry::Fresh,
             &|r: &str, _| crate::movie::parse_cast(r).map_err(|x| ("form".to_string(), x)),
         )
         .await
@@ -5286,12 +5644,22 @@ async fn write_plan(
 
 /// Reads a storyteller's reply: the value, or (diagnostic kinds, what to fix). Its flag
 /// says no tries are left.
-type Reader<T> = dyn Fn(&str, bool) -> std::result::Result<T, (String, String)> + Send + Sync;
+type Reader<'a, T> =
+    dyn Fn(&str, bool) -> std::result::Result<T, (String, String)> + Send + Sync + 'a;
+
+/// What a turn carries on from.
+enum Carry {
+    /// Nothing: a conversation of its own.
+    Fresh,
+    /// The storyteller's conversation, from the last beat in the chat.
+    Beat,
+    /// That turn of it (a session node), when it's still there.
+    Turn(Option<String>),
+}
 
 /// One JSON turn of a movie's storyteller. `take` reads the reply, or says what's wrong
 /// (diagnostic kinds, what to fix) and it's asked again while tries are left; `last`
-/// tells it no tries are left (a reply that parses is then taken as it is). `session`:
-/// carry on the storyteller's conversation (else a fresh one).
+/// tells it no tries are left (a reply that parses is then taken as it is).
 #[allow(clippy::too_many_arguments)]
 async fn movie_turn<T>(
     e: &Engine,
@@ -5301,11 +5669,12 @@ async fn movie_turn<T>(
     think: bool,
     schema: Option<Value>,
     max_tokens: u32,
-    session: bool,
-    take: &Reader<T>,
+    carry: Carry,
+    take: &Reader<'_, T>,
 ) -> std::result::Result<(T, String, Option<String>), String> {
     let cfg = &e.inner.cfg;
     let full = chat.messages();
+    let session = !matches!(carry, Carry::Fresh);
     let mut sess = if session {
         session_for(e, model).await
     } else {
@@ -5320,10 +5689,15 @@ async fn movie_turn<T>(
             full.clone(),
         )
     };
-    let node_before = chat
-        .history
-        .last()
-        .and_then(|(b, _, _)| e.st().nodes.get(b).cloned());
+    let from_beat = matches!(carry, Carry::Beat);
+    let node_before = match carry {
+        Carry::Fresh => None,
+        Carry::Beat => chat
+            .history
+            .last()
+            .and_then(|(b, _, _)| e.st().nodes.get(b).cloned()),
+        Carry::Turn(n) => n,
+    };
     let (mut sref, mut send) = match (&sess, node_before) {
         (Some(s), Some(n)) => (
             Some(SessionRef {
@@ -5334,13 +5708,16 @@ async fn movie_turn<T>(
         ),
         _ => fresh(&sess),
     };
-    if sref.as_ref().is_some_and(|r| r.from.is_some())
+    if from_beat
+        && sref.as_ref().is_some_and(|r| r.from.is_some())
         && let Some((b, _, _)) = chat.history.last()
     {
         warm_up(&mut e.st(), b);
     }
     let mut attempts = 0;
     let mut gone_retries = 0;
+    // Its first reply, as far as it could be used.
+    let mut first: Option<(String, Option<String>)> = None;
     loop {
         let req = TextRequest {
             model: model.to_string(),
@@ -5403,6 +5780,17 @@ async fn movie_turn<T>(
             Ok(v) => return Ok((v, resp.content.clone(), resp.session_node.clone())),
             Err((why, err)) if attempts < cfg.retries => {
                 attempts += 1;
+                // Asked again and no better: the first one, taken as far as it goes,
+                // rather than the reader waiting on it once more (2026-12-26 alpha: a
+                // scene written, refused, mended with a fragment twice, and all of it
+                // written again: over two minutes).
+                if let Some((said, node)) = &first {
+                    if let Ok(v) = take(said, true) {
+                        return Ok((v, said.clone(), node.clone()));
+                    }
+                } else {
+                    first = Some((resp.content.clone(), resp.session_node.clone()));
+                }
                 diag!(
                     event = "bad_reply",
                     chars = resp.content.len(),
@@ -5416,7 +5804,9 @@ async fn movie_turn<T>(
                             "That reply was invalid ({err}). Change what that takes and keep the rest; the same reply again is no use. Reply with only the JSON object."
                         )
                     } else {
-                        format!("That reply can't be used: {err}.")
+                        format!(
+                            "That reply can't be used: {err}. Write all of it again from its first line to its last, in the same layout, with that put right."
+                        )
                     },
                 );
                 match (sref.as_mut(), &resp.session_node) {
@@ -5430,7 +5820,9 @@ async fn movie_turn<T>(
                     }
                 }
             }
-            Err((_, err)) => return Err(err),
+            Err((_, err)) => {
+                return Err(format!("what the model wrote couldn't be used: {err}"));
+            }
         }
     }
 }
@@ -5506,7 +5898,9 @@ fn fit_secs(backend: &dyn Backend, models: &[ModelCaps], settings: &Settings) ->
 
 /// An error a try again can't get past (the same job is refused the same way).
 fn hopeless(err: &str) -> bool {
-    err.contains("row limit") || err.contains("Reduce the resolution or the duration")
+    err.starts_with("refused: ")
+        || err.contains("row limit")
+        || err.contains("Reduce the resolution or the duration")
 }
 
 /// A movie clip's references as they go with it, and its prompt naming them: the clip
@@ -5641,8 +6035,57 @@ struct ShotCtx<'a> {
     objects: &'a [String],
     refs: &'a [String],
     lines: &'a [String],
+    /// What the beat itself changes on the state sheet.
+    state: &'a crate::model::Sheet,
     /// A video's length (seconds), for its timeline.
     seconds: f32,
+}
+
+/// Those whose own setup picture, showing their face, goes to the picture (or video) model
+/// when they're in view: none when it takes no references.
+fn pictured(st: &State, parent: &[Hop], video: bool) -> Vec<String> {
+    let g = &st.graph;
+    let res = Resolver::new(g, parent, None);
+    let settings = res.settings();
+    let model = if video {
+        &settings.video_ref_model
+    } else {
+        &settings.image_edit_model
+    };
+    let max = st
+        .models
+        .iter()
+        .find(|c| &c.id == model)
+        .map_or_else(|| refs_accepted(model), |c| c.max_refs as usize);
+    if max == 0 {
+        return vec![];
+    }
+    res.objects()
+        .into_iter()
+        .filter(|o| {
+            // The one that would go (see `resolve_refs`), used for its face (or for all of
+            // it, when the author didn't say).
+            shows_face(g, o)
+        })
+        .map(|o| o.name.clone())
+        .collect()
+}
+
+fn shows_face(g: &Graph, o: &ObjectRev) -> bool {
+    o.refs
+        .iter()
+        .find(|r| {
+            g.media
+                .get(&r.media)
+                .is_some_and(|m| m.status == MediaStatus::Ready && m.kind == MediaKind::Image)
+        })
+        .is_some_and(|r| {
+            let u = r.use_for.to_lowercase();
+            u.trim().is_empty()
+                || ["face", "head", "look", "like"]
+                    .iter()
+                    .any(|w| u.contains(w))
+        })
 }
 
 /// Write a new picture or video out in full (see [`crate::shot`]): one turn, and once
@@ -5654,29 +6097,63 @@ async fn shot_step(
     c: ShotCtx<'_>,
 ) -> std::result::Result<Option<ShotDone>, String> {
     let video = c.kind == MediaKind::Video;
+    let pictured = pictured(&e.st(), c.parent, video);
     let turn = {
         let st = e.st();
         shot::turn(
-            &st.graph, c.parent, c.kind, c.idea, c.objects, c.refs, c.lines, c.seconds,
+            &st.graph, c.parent, c.kind, c.idea, c.objects, c.refs, c.lines, c.state, &pictured,
+            c.seconds,
         )
     };
-    // Who and what the storyteller said is in it (its media objects): each described.
-    let named: Vec<String> = c.objects.to_vec();
-    let plain = |turns: Vec<Message>| -> Vec<Message> {
-        let mut m = c.full.to_vec();
-        m.push(Message::new("assistant", c.reply.to_string()));
-        m.extend(turns);
-        m
+    let turn = Message::new("user", turn);
+    let mut full = c.full.to_vec();
+    full.push(Message::new("assistant", c.reply.to_string()));
+    full.push(turn.clone());
+    let going_on = c.session.zip(c.node).map(|(s, n)| {
+        let at = SessionRef {
+            session: s.to_string(),
+            from: Some(n.to_string()),
+        };
+        (at, vec![turn])
+    });
+    let ask = ShotAsk {
+        model: c.model,
+        video,
+        idea: c.idea.to_string(),
+        // Who and what the storyteller said is in it (its media objects): each described.
+        named: c.objects.to_vec(),
+        pictured,
+        going_on,
+        full,
     };
-    let (mut sref, mut send) = match (c.session, c.node) {
-        (Some(s), Some(n)) => (
-            Some(SessionRef {
-                session: s.to_string(),
-                from: Some(n.to_string()),
-            }),
-            vec![Message::new("user", turn.clone())],
-        ),
-        _ => (None, plain(vec![Message::new("user", turn.clone())])),
+    shot_written(e, key, ask).await
+}
+
+/// A shot to be written, asked for at the end of a conversation.
+struct ShotAsk<'a> {
+    model: &'a str,
+    video: bool,
+    idea: String,
+    /// Who and what was said to be in it.
+    named: Vec<String>,
+    /// Those whose own picture goes along and shows their face.
+    pictured: Vec<String>,
+    /// Where the backend still has the conversation, and what's new after it.
+    going_on: Option<(SessionRef, Vec<Message>)>,
+    /// The whole conversation, for when it hasn't.
+    full: Vec<Message>,
+}
+
+async fn shot_written(
+    e: &Engine,
+    key: &TaskKey,
+    c: ShotAsk<'_>,
+) -> std::result::Result<Option<ShotDone>, String> {
+    let (video, named, pictured) = (c.video, c.named, c.pictured);
+    let mut whole = c.going_on.is_none();
+    let (mut sref, mut send) = match c.going_on {
+        Some((s, m)) => (Some(s), m),
+        None => (None, c.full.clone()),
     };
     let t0 = std::time::Instant::now();
     let mut first_gaps = 0usize;
@@ -5706,7 +6183,8 @@ async fn shot_step(
                 gone = true;
                 attempts -= 1;
                 sref = None;
-                send = plain(vec![Message::new("user", turn.clone())]);
+                whole = true;
+                send = c.full.clone();
                 continue;
             }
             Ok(_) | Err(_) => break "failed",
@@ -5748,15 +6226,16 @@ async fn shot_step(
             }
             _ => {
                 sref = None;
-                if send.first().is_some_and(|m| m.role == "user") && send.len() == 1 {
-                    send = plain(vec![Message::new("user", turn.clone())]);
+                if !whole {
+                    whole = true;
+                    send = c.full.clone();
                 }
                 send.push(Message::new("assistant", resp.content.clone()));
                 send.push(fix);
             }
         }
     };
-    let prompt = best.as_ref().map(|s| s.compose(video));
+    let prompt = best.as_ref().map(|s| s.compose(video, &pictured));
     let last_gaps = best.as_ref().map_or(0, |s| s.gaps(video, &named).len());
     diag!(
         event = "shot",
@@ -5896,7 +6375,7 @@ fn commit_beat(
                 let pending = !matches!(key, TaskKey::Fork { .. });
                 (new_id("b"), Some((from.clone(), *epoch, *exit)), 0, pending)
             }
-            TaskKey::Dj { .. } => return Ok(None),
+            TaskKey::Dj { .. } | TaskKey::Chat { .. } => return Ok(None),
             TaskKey::Rerun { beat } => {
                 let Some(old) = g.beats.get(beat) else {
                     return Ok(None);
@@ -6114,78 +6593,57 @@ fn commit_beat(
                 });
             }
         }
-        // A scene's end: on to the next scene the storyteller picked (one another way
-        // through it went on to), or a new one.
-        let mut summary = None;
-        let ends_scene = matches!(out.next, NextOut::EndScene { .. });
-        let mut back = None;
-        let next = match out.next {
-            NextOut::EndScene {
-                summary: s,
-                goes_on,
-            } => {
-                summary = Some(s).filter(|s| !s.trim().is_empty());
-                match goes_on {
-                    Some(t) if t != id && context::next_scenes(g, parent, &id).contains(&t) => {
-                        Next::Rejoin { beat: t }
-                    }
-                    _ => Next::Continue,
-                }
-            }
+        // What it goes on to, by the script.
+        let (mut back, mut ends_scene) = (None, false);
+        let mut next = out.next;
+        if let Some(s) = &meta.spot {
+            let o = script::outcome(g, parent, &s.script, &s.at);
+            let meets = script::meets_at(g, parent, &s.script, &s.at);
+            next = script::next_of(&s.moment(), &o, meets);
+            (back, ends_scene) = (o.back, o.ends_scene);
             // Its way has played out: on to where the ways meet, written already or by
             // whoever goes on from here first (see `join_back`).
-            NextOut::Back => {
-                back = crate::model::forks(g, parent).0.pop().map(|f| f.beat);
-                match back
-                    .as_ref()
-                    .and_then(|f| crate::model::meeting(g, f, &id))
-                    .filter(|t| parent.iter().all(|h| &h.beat != t))
-                {
-                    Some(t) => Next::Rejoin { beat: t },
-                    None => Next::Continue,
-                }
+            if let Some(t) = back
+                .as_ref()
+                .and_then(|f| crate::model::meeting(g, f, &id))
+                .filter(|t| parent.iter().all(|h| &h.beat != t))
+            {
+                next = Next::Rejoin { beat: t };
             }
-            NextOut::Depends { on, meets, so } => {
-                let ways = context::earlier_picks(g, parent)
-                    .iter()
-                    .find(|f| f.beat == on)
-                    .and_then(|f| match &g.beats.get(&f.beat)?.next {
-                        Next::Choices { choices, .. } => {
-                            Some(choices.iter().map(|c| c.label.clone()).collect::<Vec<_>>())
-                        }
-                        _ => None,
-                    });
-                match ways {
-                    Some(ways) => Next::Depends {
-                        on,
-                        ways,
-                        meets,
-                        so: so.into_iter().map(|p| p.now).collect(),
-                    },
-                    None => Next::Continue,
-                }
-            }
-            other => other.into_next(),
-        };
-        // A beat redone with more written after it keeps its place on the road: where ways
-        // meet or an earlier pick decides, what follows was written for that.
-        let led = match key {
+        }
+        // Redone with more written after it: it keeps its place, what follows was written
+        // for that.
+        let old = match key {
             TaskKey::Rerun { beat: b } => g
                 .beats
                 .get(b)
                 .filter(|old| (0..old.next.exits()).any(|x| !g.versions(b, x).is_empty())),
             _ => None,
         };
-        let next = match led {
-            Some(old) if old.back.is_some() || matches!(old.next, Next::Depends { .. }) => {
-                back = old.back.clone();
-                old.next.clone()
-            }
-            Some(_) if back.is_some() || matches!(next, Next::Depends { .. }) => {
-                back = None;
-                Next::Continue
-            }
-            _ => next,
+        if let Some(old) = old {
+            next = old.next.clone();
+            back = old.back.clone();
+            ends_scene = old.ends_scene;
+        }
+        let (arc, arc_chat, outline, new_script) = match (old, meta.written) {
+            (Some(o), _) => (
+                o.arc.clone(),
+                o.arc_chat.clone(),
+                o.outline.clone(),
+                o.script.clone(),
+            ),
+            (None, Some((w, said))) => (
+                w.notes,
+                Some(Box::new(said)),
+                w.outline,
+                Some(Box::new(w.script)),
+            ),
+            (None, None) => (None, None, None, None),
+        };
+        let moment = match (old, meta.spot) {
+            (Some(o), _) => o.moment.clone(),
+            (None, Some(s)) => s.at,
+            (None, None) => vec![],
         };
         let mut edges = Vec::new();
         if let Some((from, ep, exit)) = &origin
@@ -6236,7 +6694,7 @@ fn commit_beat(
             lines: out.lines,
             show,
             state: StateOps::default(),
-            summary,
+            summary: None,
             // The scene's title names it on the map and starts its sounds afresh.
             label: out
                 .scene
@@ -6257,8 +6715,11 @@ fn commit_beat(
             sys: meta.sys,
             seg_start: meta.seg_start,
             kept_going: false,
-            arc: meta.arc.as_ref().map(|a| a.0.clone()),
-            arc_chat: meta.arc.map(|a| a.1),
+            arc,
+            arc_chat,
+            outline,
+            script: new_script,
+            moment,
             clip,
             // From when its task began (each try of it included).
             took_secs: st.tasks.get(key).map(|t| t.started.elapsed().as_secs_f32()),
@@ -6526,6 +6987,7 @@ fn what(g: &Graph, k: &TaskKey) -> String {
             Some(r) => format!("song for request {r}"),
             None => format!("song {n}"),
         },
+        TaskKey::Chat { chat, .. } => format!("chat {chat}"),
         TaskKey::Media { media } => match g.media.get(media) {
             Some(m) => format!(
                 "{} {media} for {}",
@@ -6590,6 +7052,7 @@ fn movie_label_for(g: &Graph, k: &TaskKey) -> String {
         TaskKey::Fork { from, .. } => format!("A new version of clip {}", next(from)),
         TaskKey::Rerun { beat } => format!("Writing clip {} again", clip_number(g, beat)),
         TaskKey::Dj { .. } => "Writing a song".into(),
+        TaskKey::Chat { .. } => "A chat".into(),
         TaskKey::Media { media } => match g.media.get(media) {
             Some(m) => match (&m.beat, m.kind) {
                 (None, MediaKind::Audio) => format!("Making a voice for {}", m.caption),
@@ -6605,6 +7068,9 @@ fn movie_label_for(g: &Graph, k: &TaskKey) -> String {
 fn label_for(g: &Graph, k: &TaskKey, reader: Option<&BeatId>) -> String {
     if crate::movie::is_movie(g) {
         return movie_label_for(g, k);
+    }
+    if let Some(l) = chat::label(g, k) {
+        return l;
     }
     let ahead = |b: &BeatId| reader.and_then(|r| screens_ahead(g, r, b));
     // The screen behind an exit of `from`: one past `from`.
@@ -6633,6 +7099,7 @@ fn label_for(g: &Graph, k: &TaskKey, reader: Option<&BeatId>) -> String {
             request: Some(_), ..
         } => "Writing your request".into(),
         TaskKey::Dj { .. } => "Writing a new song".into(),
+        TaskKey::Chat { .. } => "Writing in a chat".into(),
         TaskKey::Media { media } => match g.media.get(media) {
             // Shown to the listener only (never logged).
             Some(m) if m.kind == MediaKind::Music => format!("Making \"{}\"", m.caption),
@@ -6770,6 +7237,16 @@ fn resolve_refs(
             }
         }
     }
+    // The author's own pictures before any made since, which only drift from them: first is
+    // what a model follows most, and what stays when it takes fewer (2026-12-26 alpha). A
+    // video may start from the picture named first: there, only when they don't all fit.
+    if m.kind == MediaKind::Image || refs.len() > max {
+        refs.sort_by_key(|id| {
+            !objects
+                .iter()
+                .any(|o| o.refs.iter().any(|r| &r.media == id))
+        });
+    }
     refs.truncate(max);
     // How the model names its k-th reference; past what it takes, a name in words.
     let word_for = |id: &str| {
@@ -6817,7 +7294,7 @@ fn resolve_refs(
             // whose face (2026-12-03 movie run).
             Some(if u.is_empty() {
                 format!(
-                    "{} ({}): what {} looks like, not where it is; the pose, place, light and framing as described here.",
+                    "{} ({}): exactly what {} looks like, the same face and features, whatever another picture shows; not where it is: the pose, place, light and framing as described here.",
                     label(id),
                     o.name,
                     o.name
@@ -6908,7 +7385,7 @@ fn default_tag(model: &str) -> Option<String> {
 pub fn refs_accepted(model: &str) -> usize {
     match model {
         "qwen-image-2.1-turbo" => 10,
-        "qwen-image-edit-rapid" => 1,
+        "qwen-image-edit-rapid" => 3,
         "fasth3-omni" => 9,
         _ => 0,
     }
@@ -6925,7 +7402,8 @@ fn audio_job(e: &Engine, m: &Media) -> std::result::Result<Job, String> {
             .as_deref()
             .and_then(|b| find_path(g, b))
             .unwrap_or_default();
-        let s = Resolver::new(g, &at, None).settings();
+        // (A chat's: as the scenario was when it started.)
+        let s = chat::settings_of(g, m).unwrap_or_else(|| Resolver::new(g, &at, None).settings());
         let a = m
             .audio
             .clone()
@@ -7116,7 +7594,7 @@ async fn run_dj(
         false,
         Some(crate::radio::schema(max)),
         4000,
-        false,
+        Carry::Fresh,
         &move |r: &str, _last: bool| {
             crate::radio::parse(r, max).map_err(|x| ("form".to_string(), x))
         },
@@ -7244,6 +7722,10 @@ async fn run_media(e: &Engine, key: &TaskKey, media: &str) -> std::result::Resul
     if let Some(m) = music {
         let job = music_job(e, &m)?;
         return finish_media(e, key, m, job, 0, None).await;
+    }
+    // A chat's picture or video: from its own scenario.
+    if let Some(r) = chat::run_media(e, key, media).await {
+        return r;
     }
     let (m, prompt, model, refs, loras, voices, sent, from_video) = 'job: {
         let st = e.st();
@@ -7798,6 +8280,7 @@ async fn finish_media(
             };
             let made_secs = video_secs(&m, &bytes);
             m.made.took_secs = Some(began.elapsed().as_secs_f32());
+            m.made.at = Some(now_ms());
             Media {
                 status: MediaStatus::Ready,
                 blob: Some(blob),
@@ -7829,6 +8312,13 @@ async fn finish_media(
         }
     };
     let id = done.id.clone();
+    // Deleted while it was being made.
+    if !e.st().graph.media.contains_key(&id) {
+        for b in done.blob.iter().chain(&done.last_frame) {
+            let _ = e.inner.story.delete_blob(b);
+        }
+        return Ok(());
+    }
     // Asked for again at a new size while this was being made (a new shape in setup):
     // this one is the old size, so it's dropped and the new one made.
     let redone = e.st().graph.media.get(&id).is_some_and(|now| {
@@ -7858,6 +8348,7 @@ async fn finish_media(
         detailed = done.detailed,
     );
     let video = done.kind == MediaKind::Video && done.status == MediaStatus::Ready;
+    chat::made(e, &done);
     e.write(Record::Media(done)).map_err(|x| x.to_string())?;
     e.emit(Event::Media { media: id });
     if video {
@@ -7929,6 +8420,9 @@ mod tests {
             kept_going: false,
             arc: None,
             arc_chat: None,
+            outline: None,
+            script: None,
+            moment: vec![],
             back: None,
             clip: None,
             took_secs: None,
@@ -7949,6 +8443,7 @@ mod tests {
             own: false,
             lasting: None,
             way: None,
+            leaves: None,
         };
         let two = Next::Choices {
             choices: vec![choice(), choice()],
@@ -8081,7 +8576,7 @@ mod tests {
         m.prompt = "Pip on <Picture 1>".into();
         m.detailed = true;
         let (refs, _) = resolve_refs(&g, &m, std::slice::from_ref(&pip), 10, None, &[]);
-        assert_eq!(refs, ["mscreen", "m1aa"]);
+        assert_eq!(refs, ["m1aa", "mscreen"]);
         // Without the shot step, only what was named (as before).
         m.detailed = false;
         let (refs, _) = resolve_refs(&g, &m, std::slice::from_ref(&pip), 10, None, &[]);
@@ -8133,7 +8628,7 @@ mod tests {
         // Pip's setup picture, with no "use for": what Pip looks like, nothing more.
         assert_eq!(
             p,
-            "<Picture 1> (Pip): what Pip looks like, not where it is; the pose, place, light and framing as described here.
+            "<Picture 1> (Pip): exactly what Pip looks like, the same face and features, whatever another picture shows; not where it is: the pose, place, light and framing as described here.
 
 Pip from <Picture 1> beside <Picture 2>; starts as <Picture 3>, not still painting"
         );
@@ -8152,10 +8647,15 @@ Pip from <Picture 1> beside <Picture 2>; starts as <Picture 3>, not still painti
         assert_eq!(refs, ["m1aa", "m3cc"]);
         assert_eq!(
             p,
-            "<image1> (Pip): what Pip looks like, not where it is; the pose, place, light and framing as described here.
+            "<image1> (Pip): exactly what Pip looks like, the same face and features, whatever another picture shows; not where it is: the pose, place, light and framing as described here.
 
 <image1> in <image2>"
         );
+        // One picture is all it takes: the author's, not the one made since.
+        i.prompt = "as in <Picture 1>".into();
+        let one = resolve_refs(&g, &i, std::slice::from_ref(&pip), 1, None, &[]).0;
+        assert_eq!(one, ["m1aa"]);
+        i.prompt = "<Picture 2> in <Picture 1>".into();
         // A model without references gets names in words.
         let (refs, p) = resolve_refs(&g, &i, std::slice::from_ref(&pip), 0, None, &[]);
         assert!(refs.is_empty());
